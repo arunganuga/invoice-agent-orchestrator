@@ -1,4 +1,5 @@
 from langchain_google_genai import ChatGoogleGenerativeAI
+from langgraph.types import interrupt
 from src.schemas import ExtractedInvoice, LineItem, AuditResult
 from src.state import InvoiceState
 from src.tools import search_vendor_contracts
@@ -90,8 +91,19 @@ def pay_node(state: InvoiceState) -> dict:
     return {"status": "PAID"}
 
 def escalate_node(state: InvoiceState) -> dict:
-    reason = state.get("escalation_reason")
     discrepancies = state["audit_result"].get("discrepancies", [])
-    print(f"[Escalation Handler] Halting auto-pay! Reason: {reason}")
-    print(f"[Escalation Handler] Discrepancies for Finance Manager: {discrepancies}")
-    return {"status": "AWAITING_HUMAN_REVIEW"}
+    print(f"\n[Escalation Handler] Pausing workflow for human review...")
+
+    decision = interrupt({
+        "message": "Invoice flagged for contract/risk violation. Approve payment anyway?",
+        "vendor_id": state["extracted_data"]["vendor_id"],
+        "total": state["extracted_data"]["total"],
+        "discrepancies": discrepancies
+    })
+    
+    if decision.strip().lower() == "approve":
+        print("[Escalation Handler] Human approved bypass. Paying anyway...")
+        return {"status": "HUMAN_APPROVED"}
+    
+    print("[Escalation Handler] Human rejected. Refunding and cancelling...")
+    return {"status": "REJECTED"}

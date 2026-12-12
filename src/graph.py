@@ -8,7 +8,12 @@ def route_after_validation(state: InvoiceState) -> str:
         return "pay"
     return "escalate"
 
-def build_graph():
+def route_after_human_review(state: InvoiceState) -> str:
+    if state["status"] == "HUMAN_APPROVED":
+        return "pay"
+    return "end"
+
+def build_graph(checkpointer=None):
     builder = StateGraph(InvoiceState)
     builder.add_node("extract", extract_node)
     builder.add_node("audit", audit_node)
@@ -30,9 +35,14 @@ def build_graph():
         {"pay": "pay", "escalate": "escalate"}
     )
 
+    builder.add_conditional_edges(
+        "escalate",
+        route_after_human_review,
+        {"pay": "pay", "end": END}
+    )
+
     # Final terminal edges
     builder.add_edge("pay", END)
-    builder.add_edge("escalate", END)
 
-    graph = builder.compile()
+    graph = builder.compile(checkpointer=checkpointer)
     return graph
