@@ -20,8 +20,8 @@ async def lifespan(app: FastAPI):
     global graph_app
     with psycopg.connect(DB_URL) as conn:
         with conn.cursor() as cur:
-            cur.execute("""CREATE TABLE IF NOT EXISTS workflow_state (
-                id VARCHAR(50) PRIMARY KEY,
+            cur.execute("""CREATE TABLE IF NOT EXISTS workflow_threads (
+                thread_id VARCHAR(50) PRIMARY KEY,
                 title TEXT NOT NULL, 
                 status TEXT NOT NULL DEFAULT 'NEW',
                 created_at TIMESTAMP DEFAULT NOW());
@@ -56,7 +56,7 @@ class ResumeReq(BaseModel):
 def _update_thread_status(thread_id: str, status: str):
     with psycopg.connect(DB_URL) as conn:
         with conn.cursor() as cur:
-            cur.execute("UPDATE workflow_state SET status=%s WHERE id=%s", (status, thread_id))
+            cur.execute("UPDATE workflow_threads SET status=%s WHERE thread_id=%s", (status, thread_id))
         conn.commit()
 
 def _get_thread_snapshot(thread_id: str) -> dict:
@@ -69,7 +69,7 @@ def _get_thread_snapshot(thread_id: str) -> dict:
     snapshot = graph_app.get_state(config)
     interrupt_data = None
 
-    if snapshot.next and snapshot.tasks and snaphot.tasks[0].interrupts:
+    if snapshot.next and snapshot.tasks and snapshot.tasks[0].interrupts:
         interrupt_data = snapshot.tasks[0].interrupts[0].value
 
     values = snapshot.values or {}
@@ -86,7 +86,7 @@ def _get_thread_snapshot(thread_id: str) -> dict:
 def list_threads():
     with psycopg.connect(DB_URL) as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT id, title, status, created_at FROM workflow_state ORDER BY created_at DESC")
+            cur.execute("SELECT thread_id, title, status, created_at FROM workflow_threads ORDER BY created_at DESC")
             threads = []
             for (thread_id, title, status, created_at) in cur.fetchall():
                 threads.append({
@@ -137,7 +137,7 @@ def run_thread(thread_id: str, req: RunInvoiceReq):
         "run_id": thread_id,
         "raw_invoice_text": req.raw_invoice_text,
         "extracted_data": None,
-        "aduit_result": None,
+        "audit_result": None,
         "risk_result": None,
         "status": "NEW",
         "escalation_reason": None,
@@ -150,18 +150,18 @@ def run_thread(thread_id: str, req: RunInvoiceReq):
     return result
 
 
-    @app.post("/threads/{thread_id}/resume")
-    def resume_thread(thread_id: str, req: ResumeReq):
-        if(req.decision.lower() not in ["approve", "reject"]):
-            raise HTTPException(status_code=400, detail="decision must be 'approve' or 'reject'")
+@app.post("/threads/{thread_id}/resume")
+def resume_thread(thread_id: str, req: ResumeReq):
+    if(req.decision.lower() not in ["approve", "reject"]):
+        raise HTTPException(status_code=400, detail="decision must be 'approve' or 'reject'")
 
-        config = {
-            "configurable": {
-                "thread_id": thread_id
-            }
+    config = {
+        "configurable": {
+            "thread_id": thread_id
         }
+    }
 
-        graph_app.invoke(Command(resume=req.decision), config = config)
-        result = _get_thread_snapshot(thread_id)
-        _update_thread_status(thread_id, result["status"])
-        return result
+    graph_app.invoke(Command(resume=req.decision), config = config)
+    result = _get_thread_snapshot(thread_id)
+    _update_thread_status(thread_id, result["status"])
+    return result
