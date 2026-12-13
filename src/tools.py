@@ -1,5 +1,7 @@
 import os
 from pinecone import Pinecone
+import psycopg
+import redis
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
 
 INDEX_NAME = "vendor-contracts"
@@ -26,3 +28,29 @@ def search_vendor_contracts(vendor_id: str, query: str, top_k: int = 2) -> list[
 
     clauses = [match["metadata"]["text"] for match in results["matches"]]
     return clauses
+
+def get_purchase_order(po_number: str) -> dict | None:
+    """Fetches Purchase Order from Postgres and returns dict if PO is approved"""
+    if not po_number:
+        return None
+    with psycopg.connect(os.getenv("DATABASE_URL")) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT po_number, vendor_id, max_amount, status FROM purchase_orders WHERE po_number = %s", (po_number,))
+            row = cur.fetchone()
+            if not row:
+                return None
+            return {
+                "po_number": row[0],
+                "vendor_id": row[1],
+                "max_amount": float(row[2]),
+                "status": row[3],
+            }
+
+def acquire_payment_lock(run_id: str) -> bool:
+    """Atomic Redis idempotency lock (24h TTL). Returns true if lock acquired , False if already paid."""
+    r = redis.from_url(os.getenv("REDIS_URL", "redis://localhost:6379/0"))
+    return bool(r.set(
+        f"payment:idempotency:{run_id}", 
+        "LOCKED",
+        nx=True,
+        ex=86400))

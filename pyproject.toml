@@ -8,6 +8,7 @@ authors = [
 ]
 requires-python = ">=3.12"
 dependencies = [
+    "fastapi>=0.168.0",
     "langchain>=1.5.2",
     "langchain-google-genai>=4.5.3",
     "langchain-pinecone>=0.2.13",
@@ -18,11 +19,8 @@ dependencies = [
     "pydantic>=2.14.4",
     "python-dotenv>=1.2.4",
     "redis>=8.2.0",
+    "uvicorn>=0.56.0",
 ]
 
-[project.scripts]
-invoice-agent-orchestrator = "invoice_agent_orchestrator:main"
-
-[build-system]
-requires = ["uv_build>=0.13.10,<0.14.0"]
-build-backend = "uv_build"
+[tool.uv]
+package = false

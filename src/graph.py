@@ -2,6 +2,14 @@ from langgraph.graph import StateGraph, START, END
 from src.state import InvoiceState
 from src.nodes import extract_node, audit_node, risk_node, validate_node, pay_node, escalate_node
 
+def route_after_extract(state: InvoiceState) -> str:
+    po = (state.get("extracted_data") or {}).get("po_number")
+    if po:
+        return ["audit", "risk"]
+    if state.get("retry_count", 0) < 2:
+        return ["extract"]
+    return "validate"
+
 def route_after_validation(state: InvoiceState) -> str:
     """Deterministic router: decides which downstream node runs next."""
     if state["status"] == "APPROVED":
@@ -23,8 +31,12 @@ def build_graph(checkpointer=None):
     builder.add_node("escalate", escalate_node)
 
     builder.add_edge(START, "extract")
-    builder.add_edge("extract", "audit")
-    builder.add_edge("extract", "risk")
+    builder.add_conditional_edges(
+        "extract",
+        route_after_extract,
+        {"extract": "extract", "audit": "audit", "risk": "risk", "validate": "validate"},
+    )
+
     builder.add_edge("audit", "validate")
     builder.add_edge("risk", "validate")
 
