@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 load_dotenv()
 
-import psycopg
+from psycopg_pool import ConnectionPool
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -13,25 +13,28 @@ from langgraph.types import Command
 from src.graph import build_graph
 
 DB_URL = os.getenv("DATABASE_URL")
+pool: ConnectionPool | None = None
 graph_app = None
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global graph_app
-    with psycopg.connect(DB_URL) as conn:
-        with conn.cursor() as cur:
-            cur.execute("""CREATE TABLE IF NOT EXISTS workflow_threads (
-                thread_id VARCHAR(50) PRIMARY KEY,
-                title TEXT NOT NULL, 
-                status TEXT NOT NULL DEFAULT 'NEW',
-                created_at TIMESTAMP DEFAULT NOW());
-            """)
-            conn.commit()
+    global pool, graph_app
+    with ConnectionPool(DB_URL, min_size=1, max_size=10) as p:
+        pool = p
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""CREATE TABLE IF NOT EXISTS workflow_threads (
+                    thread_id VARCHAR(50) PRIMARY KEY,
+                    title TEXT NOT NULL, 
+                    status TEXT NOT NULL DEFAULT 'NEW',
+                    created_at TIMESTAMP DEFAULT NOW());
+                """)
+                conn.commit()
 
-    with PostgresSaver.from_conn_string(DB_URL) as checkpointer:
-        checkpointer.setup()
-        graph_app = build_graph(checkpointer=checkpointer)
-        yield
+        with PostgresSaver.from_conn_string(DB_URL) as checkpointer:
+            checkpointer.setup()
+            graph_app = build_graph(checkpointer=checkpointer)
+            yield
     
 
 app = FastAPI(lifespan=lifespan)
@@ -54,7 +57,7 @@ class ResumeReq(BaseModel):
     decision: str
 
 def _update_thread_status(thread_id: str, status: str):
-    with psycopg.connect(DB_URL) as conn:
+    with pool.connection() as conn:
         with conn.cursor() as cur:
             cur.execute("UPDATE workflow_threads SET status=%s WHERE thread_id=%s", (status, thread_id))
         conn.commit()
@@ -84,7 +87,7 @@ def _get_thread_snapshot(thread_id: str) -> dict:
 
 @app.get("/threads")
 def list_threads():
-    with psycopg.connect(DB_URL) as conn:
+    with pool.connection() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT thread_id, title, status, created_at FROM workflow_threads ORDER BY created_at DESC")
             threads = []
@@ -101,7 +104,7 @@ def list_threads():
 @app.post("/threads")
 def create_thread(req: CreateThreadReq):
     thread_id = f"thread-{uuid.uuid4().hex[:8]}"
-    with psycopg.connect(DB_URL) as conn:
+    with pool.connection() as conn:
         with conn.cursor() as cur:
             cur.execute("INSERT INTO workflow_threads(thread_id, title, status) VALUES(%s, %s, 'NEW')", (thread_id, req.title),)
         conn.commit()
@@ -111,7 +114,7 @@ def create_thread(req: CreateThreadReq):
 
 @app.delete("/threads/{thread_id}")
 def delete_thread(thread_id: str):
-    with psycopg.connect(DB_URL) as conn:
+    with pool.connection() as conn:
         with conn.cursor() as cur:
             cur.execute("DELETE from workflow_threads where thread_id=%s", (thread_id,))
 
