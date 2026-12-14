@@ -40,6 +40,7 @@ flowchart TD
 | Relational DB | PostgreSQL 16 (`psycopg[binary]`, `psycopg_pool.ConnectionPool`) |
 | Idempotency Lock | Redis 7 (`redis-py`) |
 | API Server | FastAPI + Pydantic |
+| Observability | Langfuse (`langfuse.langchain.CallbackHandler`, `@observe`, `propagate_attributes`) |
 | Frontend SPA | React 19 + Vite (`invoice-agent-ui`) |
 | Package Manager | `uv` (Python >= 3.12), `npm` (Frontend) |
 
@@ -80,6 +81,7 @@ invoice-agent-orchestrator/
 - **Node.js & npm** (for the `invoice-agent-ui` React SPA)
 - Docker Desktop (or Docker Engine + Compose)
 - A Google Gemini API key
+- A [Langfuse](https://langfuse.com/) project (for LLM & tool tracing)
 
 ### 2. Configure environment variables
 Create a `.env` file in the project root:
@@ -92,6 +94,11 @@ GOOGLE_API_KEY=your-google-api-key
 # Any dummy string works for Pinecone Local
 PINECONE_API_KEY=pclocal
 PINECONE_HOST=http://localhost:5080
+
+# Langfuse Observability
+LANGFUSE_PUBLIC_KEY=your-langfuse-public-key
+LANGFUSE_SECRET_KEY=your-langfuse-secret-key
+LANGFUSE_BASE_URL=https://cloud.langfuse.com
 ```
 
 ### 3. Start local services
@@ -181,3 +188,18 @@ Other available npm scripts in `invoice-agent-ui/`:
 - **`workflow_threads`** (created by `api.py` on startup): lightweight metadata for listing threads (`thread_id`, `title`, `status`, `created_at`).
 - **`purchase_orders`** (created by `seed_postgress.py`): sample ERP purchase orders (`po_number`, `vendor_id`, `max_amount`, `status`).
 - **LangGraph checkpoint tables** (created by `checkpointer.setup()`): `checkpoints`, `checkpoint_blobs`, `checkpoint_writes`, and `checkpoint_migrations`.
+
+---
+
+## Observability (Langfuse)
+
+Langfuse (`langfuse>=5.3.0`) traces both LangGraph/Gemini calls and custom tool executions:
+
+- **Per-Request LangGraph Tracing (`api.py`)**:
+  - `POST /threads/{thread_id}/run` and `POST /threads/{thread_id}/resume` initialize a per-request `CallbackHandler()` (from `langfuse.langchain`) and pass it via `config["callbacks"]`.
+  - `with propagate_attributes(session_id=thread_id, tags=[...])` wraps `graph_app.invoke(...)` so initial runs (`["invoice-pipeline", "run"]`) and human-in-the-loop resumes (`["invoice-pipeline", "resume"]`) are grouped under the same `session_id` in Langfuse.
+  - `get_client().flush()` is called after `/run` to flush buffered trace events.
+- **Tool-Level Instrumentation (`src/tools.py`)**:
+  - `search_vendor_contracts` → `@observe(name="pinecone_contract_search", as_type="retriever")`
+  - `get_purchase_order` → `@observe(name="postgres_po_lookup", as_type="span")`
+  - `acquire_payment_lock` → `@observe(name="redis_idempotency_lock", as_type="span")`
