@@ -3,9 +3,11 @@ from pinecone import Pinecone
 import psycopg
 import redis
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
+from langfuse import observe
 
 INDEX_NAME = "vendor-contracts"
 
+@observe(name="pinecone_contract_search", as_type="retriever")
 def search_vendor_contracts(vendor_id: str, query: str, top_k: int = 2) -> list[str]:
     """Semantically searches Pinecone Local for contract clauses matching a vendor."""
     pinecone_host = os.getenv("PINECONE_HOST", "http://localhost:5080")
@@ -29,6 +31,8 @@ def search_vendor_contracts(vendor_id: str, query: str, top_k: int = 2) -> list[
     clauses = [match["metadata"]["text"] for match in results["matches"]]
     return clauses
 
+
+@observe(name="postgres_po_lookup", as_type="span")
 def get_purchase_order(po_number: str) -> dict | None:
     """Fetches Purchase Order from Postgres and returns dict if PO is approved"""
     if not po_number:
@@ -46,6 +50,7 @@ def get_purchase_order(po_number: str) -> dict | None:
                 "status": row[3],
             }
 
+@observe(name="redis_idempotency_lock", as_type="span")
 def acquire_payment_lock(run_id: str) -> bool:
     """Atomic Redis idempotency lock (24h TTL). Returns true if lock acquired , False if already paid."""
     r = redis.from_url(os.getenv("REDIS_URL", "redis://localhost:6379/0"))

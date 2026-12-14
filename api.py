@@ -11,6 +11,8 @@ from pydantic import BaseModel
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.types import Command
 from src.graph import build_graph
+from langfuse import get_client, propagate_attributes
+from langfuse.langchain import CallbackHandler
 
 DB_URL = os.getenv("DATABASE_URL")
 pool: ConnectionPool | None = None
@@ -130,10 +132,12 @@ def get_thread(thread_id: str) -> dict:
 
 @app.post("/threads/{thread_id}/run")
 def run_thread(thread_id: str, req: RunInvoiceReq):
+    langfuse_handler = CallbackHandler()
     config = {
         "configurable": {
             "thread_id": thread_id
-        }
+        },
+        "callbacks": [langfuse_handler],
     }
 
     initial_state = {
@@ -146,7 +150,10 @@ def run_thread(thread_id: str, req: RunInvoiceReq):
         "escalation_reason": None,
         "retry_count": 0,
     }
-    graph_app.invoke(initial_state, config=config)
+    with propagate_attributes(session_id=thread_id, tags=["invoice-pipeline", "run"]):
+        result = graph_app.invoke(initial_state, config=config)
+    
+    get_client().flush()
     result = _get_thread_snapshot(thread_id)
 
     _update_thread_status(thread_id, result["status"])
@@ -158,13 +165,19 @@ def resume_thread(thread_id: str, req: ResumeReq):
     if(req.decision.lower() not in ["approve", "reject"]):
         raise HTTPException(status_code=400, detail="decision must be 'approve' or 'reject'")
 
+    langfuse_handler = CallbackHandler()
+
     config = {
         "configurable": {
             "thread_id": thread_id
-        }
+        },
+        "callbacks": [langfuse_handler]
     }
 
-    graph_app.invoke(Command(resume=req.decision), config = config)
+    with propagate_attributes(session_id=thread_id, tags=["invoice-pipeline", "resume"]):
+        graph_app.invoke(Command(resume=req.decision), config=config)
+
+    get_client().flush()
     result = _get_thread_snapshot(thread_id)
     _update_thread_status(thread_id, result["status"])
     return result
