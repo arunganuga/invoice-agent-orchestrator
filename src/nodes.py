@@ -32,7 +32,8 @@ def extract_node(state: InvoiceState) -> dict:
     print("[Extractor] Done. Extracted fields:", list(result.model_dump().keys()))
     return {
         "extracted_data": result.model_dump(),
-        "status": "AUDITING"
+        "retry_count": attempt,
+        "status": "EXTRACTED"
     }
 
 def audit_node(state: InvoiceState) -> dict:
@@ -80,8 +81,8 @@ def risk_node(state: InvoiceState) -> dict:
 
 def validate_node(state: InvoiceState) -> dict:
     print("[Orchestrator] Running deterministic validation gate...")
-    audit = state["audit_result"] or {}
-    risk = state["risk_result"] or {}
+    audit = state.get("audit_result") or {}
+    risk = state.get("risk_result") or {}
     data = state.get("extracted_data") or {}
     total = state["extracted_data"]["total"]
 
@@ -107,7 +108,7 @@ def pay_node(state: InvoiceState) -> dict:
     return {"status": "PAID"}
 
 def escalate_node(state: InvoiceState) -> dict:
-    discrepancies = state["audit_result"].get("discrepancies", [])
+    discrepancies = (state.get("audit_result") or {}).get("discrepancies", [])
     reason = state.get("escalation_reason", "Compliance check failed.")
     print(f"\n[Escalation Handler] Pausing workflow for human review...")
 
