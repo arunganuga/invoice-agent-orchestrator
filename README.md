@@ -40,7 +40,8 @@ flowchart TD
 | Relational DB | PostgreSQL 16 (`psycopg[binary]`, `psycopg_pool.ConnectionPool`) |
 | Idempotency Lock | Redis 7 (`redis-py`) |
 | API Server | FastAPI + Pydantic |
-| Package Manager | `uv` (Python >= 3.12) |
+| Frontend SPA | React 19 + Vite (`invoice-agent-ui`) |
+| Package Manager | `uv` (Python >= 3.12), `npm` (Frontend) |
 
 ---
 
@@ -55,6 +56,12 @@ invoice-agent-orchestrator/
 ├── seed_pinecone.py     # Embeds and upserts sample vendor contract clauses
 ├── test_gemini.py       # Quick Gemini connectivity smoke test
 ├── pyproject.toml       # Project dependencies (uv)
+├── invoice-agent-ui/    # React + Vite SPA for managing invoice threads & reviews
+│   ├── package.json     # Frontend dependencies & scripts (dev, build, lint, preview)
+│   ├── vite.config.js   # Vite configuration
+│   └── src/
+│       ├── App.jsx      # Thread sidebar, invoice runner, state viewer, HITL approve/reject
+│       └── main.jsx     # React entry point
 └── src/
     ├── state.py         # InvoiceState TypedDict schema
     ├── schemas.py       # Pydantic models (LineItem, ExtractedInvoice, AuditResult)
@@ -70,6 +77,7 @@ invoice-agent-orchestrator/
 ### 1. Prerequisites
 - Python **3.12+**
 - [`uv`](https://docs.astral.sh/uv/)
+- **Node.js & npm** (for the `invoice-agent-ui` React SPA)
 - Docker Desktop (or Docker Engine + Compose)
 - A Google Gemini API key
 
@@ -129,6 +137,29 @@ uv run uvicorn api:app --reload
 ```
 
 CORS is preconfigured for `http://localhost:5173`.
+
+### Option C: React SPA (`invoice-agent-ui`)
+The `invoice-agent-ui` directory contains a React + Vite single-page application that connects to the FastAPI backend at `http://localhost:8000`.
+
+1. Start the FastAPI server (Option B above) so the API is listening on `http://localhost:8000`.
+2. Install frontend dependencies and start the Vite dev server:
+   ```bash
+   cd invoice-agent-ui
+   npm install
+   npm run dev
+   ```
+3. Open `http://localhost:5173` in your browser.
+
+**UI capabilities (`src/App.jsx`):**
+- Create, select, and delete invoice workflow threads in the left sidebar.
+- Submit raw invoice text (pre-populated with a sample `VEND-101` / `PO-8841` invoice) to run the LangGraph pipeline.
+- Inspect the live workflow state, extracted fields, and audit results.
+- Approve or reject paused workflows when LangGraph triggers a human-in-the-loop `interrupt()`.
+
+Other available npm scripts in `invoice-agent-ui/`:
+- `npm run build` — build production assets
+- `npm run preview` — preview the production build locally
+- `npm run lint` — run ESLint
 
 ---
 
