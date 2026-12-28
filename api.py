@@ -1,7 +1,6 @@
 from contextlib import asynccontextmanager
 import logging
-import os
-import uuid
+import secrets
 
 from dotenv import load_dotenv
 
@@ -16,15 +15,17 @@ from langgraph.types import Command
 from pydantic import BaseModel, Field, field_validator
 
 from src.config import configure_logging, load_settings
+from src.domain import Decision, WorkflowStatus
 from src.graph import build_graph
 from src.resources import AppResources, create_resources
+from src.state import new_invoice_state
 
 logger = logging.getLogger(__name__)
+settings = load_settings()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    settings = load_settings()
     configure_logging(settings.log_level)
 
     with create_resources(settings) as resources:
@@ -55,14 +56,9 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Invoice Agent Orchestrator", lifespan=lifespan)
 
-_cors_origins = [
-    origin.strip()
-    for origin in os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",")
-    if origin.strip()
-]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=_cors_origins,
+    allow_origins=settings.cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -86,19 +82,18 @@ class CreateThreadReq(BaseModel):
 
 
 class RunInvoiceReq(BaseModel):
-    raw_invoice_text: str = Field(..., min_length=1, max_length=50_000)
+    raw_invoice_text: str = Field(..., min_length=1)
 
 
 class ResumeReq(BaseModel):
-    decision: str
+    decision: Decision
 
-    @field_validator("decision")
+    @field_validator("decision", mode="before")
     @classmethod
-    def validate_decision(cls, value: str) -> str:
-        normalized = value.strip().lower()
-        if normalized not in ("approve", "reject"):
-            raise ValueError("decision must be 'approve' or 'reject'")
-        return normalized
+    def normalize_decision(cls, value: str) -> str:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
 
 
 def _ensure_thread_exists(resources: AppResources, thread_id: str) -> None:
@@ -128,7 +123,11 @@ def _get_thread_snapshot(graph_app, thread_id: str) -> dict:
         interrupt_data = snapshot.tasks[0].interrupts[0].value
 
     values = snapshot.values or {}
-    status = "AWAITING_REVIEW" if interrupt_data else values.get("status", "NEW")
+    status = (
+        WorkflowStatus.AWAITING_REVIEW.value
+        if interrupt_data
+        else values.get("status", WorkflowStatus.NEW.value)
+    )
     return {
         "thread_id": thread_id,
         "status": status,
@@ -185,16 +184,16 @@ def list_threads(resources: AppResources = Depends(get_resources)):
 
 @app.post("/threads")
 def create_thread(req: CreateThreadReq, resources: AppResources = Depends(get_resources)):
-    thread_id = f"thread-{uuid.uuid4().hex[:8]}"
+    thread_id = f"thread-{secrets.token_hex(resources.settings.thread_id_bytes)}"
     with resources.db_pool.connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO workflow_threads(thread_id, title, status) VALUES(%s, %s, 'NEW')",
-                (thread_id, req.title),
+                "INSERT INTO workflow_threads(thread_id, title, status) VALUES(%s, %s, %s)",
+                (thread_id, req.title, WorkflowStatus.NEW.value),
             )
         conn.commit()
 
-    return {"thread_id": thread_id, "title": req.title, "status": "NEW"}
+    return {"thread_id": thread_id, "title": req.title, "status": WorkflowStatus.NEW.value}
 
 
 @app.delete("/threads/{thread_id}")
@@ -230,6 +229,11 @@ def run_thread(
     resources: AppResources = Depends(get_resources),
     graph_app=Depends(get_graph),
 ):
+    if len(req.raw_invoice_text) > resources.settings.max_invoice_chars:
+        raise HTTPException(
+            status_code=422,
+            detail=f"raw_invoice_text exceeds max length of {resources.settings.max_invoice_chars} characters",
+        )
     _ensure_thread_exists(resources, thread_id)
     langfuse_handler = CallbackHandler()
     config = {
@@ -237,16 +241,7 @@ def run_thread(
         "callbacks": [langfuse_handler],
     }
 
-    initial_state = {
-        "run_id": thread_id,
-        "raw_invoice_text": req.raw_invoice_text,
-        "extracted_data": None,
-        "audit_result": None,
-        "risk_result": None,
-        "status": "NEW",
-        "escalation_reason": None,
-        "retry_count": 0,
-    }
+    initial_state = new_invoice_state(thread_id=thread_id, raw_invoice_text=req.raw_invoice_text)
     try:
         with propagate_attributes(session_id=thread_id, tags=["invoice-pipeline", "run"]):
             graph_app.invoke(initial_state, config=config)
@@ -280,7 +275,7 @@ def resume_thread(
 
     try:
         with propagate_attributes(session_id=thread_id, tags=["invoice-pipeline", "resume"]):
-            graph_app.invoke(Command(resume=req.decision), config=config)
+            graph_app.invoke(Command(resume=req.decision.value), config=config)
     except Exception as exc:
         logger.exception("Workflow resume failed for thread_id=%s", thread_id)
         raise HTTPException(status_code=500, detail="Workflow resume failed") from exc

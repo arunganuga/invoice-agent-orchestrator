@@ -3,6 +3,7 @@ import logging
 
 from langgraph.types import interrupt
 
+from src.domain import Decision, WorkflowStatus
 from src.resources import AppResources
 from src.schemas import AuditResult, ExtractedInvoice
 from src.state import InvoiceState
@@ -46,7 +47,7 @@ def extract_node(state: InvoiceState, resources: AppResources) -> dict:
     return {
         "extracted_data": dumped,
         "retry_count": attempt,
-        "status": "EXTRACTED",
+        "status": WorkflowStatus.EXTRACTED.value,
     }
 
 
@@ -62,7 +63,12 @@ def audit_node(state: InvoiceState, resources: AppResources) -> dict:
 
     retrieved_clauses: set[str] = set()
     for item in line_items:
-        clauses = search_vendor_contracts(resources, vendor_id, item["description"], top_k=2)
+        clauses = search_vendor_contracts(
+            resources,
+            vendor_id,
+            item["description"],
+            top_k=resources.settings.contract_search_top_k,
+        )
         retrieved_clauses.update(clauses)
 
     messages = [
@@ -91,9 +97,9 @@ def audit_node(state: InvoiceState, resources: AppResources) -> dict:
     result: AuditResult = resources.auditor_llm.invoke(messages)
     dumped = result.model_dump()
     logger.info(
-        "Audit complete (run_id=%s, po_match=%s, discrepancies=%d)",
+        "Audit complete (run_id=%s, contract_compliant=%s, discrepancies=%d)",
         run_id,
-        dumped.get("po_match"),
+        dumped.get("contract_compliant"),
         len(dumped.get("discrepancies", [])),
     )
     return {"audit_result": dumped}
@@ -122,33 +128,44 @@ def validate_node(state: InvoiceState, resources: AppResources) -> dict:
 
     if not data.get("po_number"):
         return {
-            "status": "ESCALATE",
+            "status": WorkflowStatus.ESCALATE.value,
             "escalation_reason": "PO number missing after maximum extraction retries",
         }
 
     if (
-        audit.get("po_match", False)
+        audit.get("contract_compliant", False)
         and risk.get("risk_score", 100) < cfg.auto_approve_max_risk_score
         and data.get("total", 0) < cfg.auto_approve_max_total
     ):
-        return {"status": "APPROVED", "escalation_reason": None}
+        return {"status": WorkflowStatus.APPROVED.value, "escalation_reason": None}
 
     return {
-        "status": "ESCALATE",
+        "status": WorkflowStatus.ESCALATE.value,
         "escalation_reason": "Failed validation threshold or PO/compliance check.",
     }
 
 
 def pay_node(state: InvoiceState, resources: AppResources) -> dict:
     run_id = state["run_id"]
-    if not acquire_payment_lock(resources, run_id):
-        logger.warning("Duplicate payment blocked by Redis lock (run_id=%s)", run_id)
-        return {"status": "DUPLICATE_BLOCKED"}
+    idempotency_key = state.get("thread_id", run_id)
+    if not acquire_payment_lock(resources, idempotency_key):
+        logger.warning(
+            "Duplicate payment blocked by Redis lock (thread_id=%s, run_id=%s)",
+            idempotency_key,
+            run_id,
+        )
+        return {"status": WorkflowStatus.DUPLICATE_BLOCKED.value}
 
     total = state["extracted_data"]["total"]
     vendor = state["extracted_data"]["vendor_id"]
-    logger.info("Scheduling payment of $%.2f to %s (run_id=%s)", total, vendor, run_id)
-    return {"status": "PAID"}
+    logger.info(
+        "Scheduling payment of $%.2f to %s (thread_id=%s, run_id=%s)",
+        total,
+        vendor,
+        idempotency_key,
+        run_id,
+    )
+    return {"status": WorkflowStatus.PAID.value}
 
 
 def escalate_node(state: InvoiceState) -> dict:
@@ -166,9 +183,9 @@ def escalate_node(state: InvoiceState) -> dict:
         }
     )
 
-    if str(decision).strip().lower() == "approve":
+    if str(decision).strip().lower() == Decision.APPROVE:
         logger.info("Human approved override (run_id=%s)", run_id)
-        return {"status": "HUMAN_APPROVED"}
+        return {"status": WorkflowStatus.HUMAN_APPROVED.value}
 
     logger.info("Human rejected invoice (run_id=%s)", run_id)
-    return {"status": "REJECTED"}
+    return {"status": WorkflowStatus.REJECTED.value}

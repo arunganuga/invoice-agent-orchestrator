@@ -13,5 +13,7 @@ class ExtractedInvoice(BaseModel):
     total: float = Field(description="Total invoice amount in USD")
 
 class AuditResult(BaseModel):
-    po_match: bool = Field(description="True if all line items comply with the contract clauses, False otherwise")
+    contract_compliant: bool = Field(
+        description="True if all line items comply with the PO and contract clauses, False otherwise"
+    )
     discrepancies: List[str] = Field(description="List of specific contract violations or pricing discrepancies found")

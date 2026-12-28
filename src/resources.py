@@ -8,10 +8,18 @@ from pinecone import Pinecone
 from psycopg_pool import ConnectionPool
 import redis
 
-from src.config import Settings, load_settings, resolve_pinecone_index_host
+from src.config import Settings, load_settings
 from src.schemas import AuditResult, ExtractedInvoice
 
 logger = logging.getLogger(__name__)
+
+
+def resolve_pinecone_index_host(pc: Pinecone, index_name: str, pinecone_host: str) -> str:
+    index_host = pc.describe_index(name=index_name).host
+    if not index_host.startswith(("http://", "https://")):
+        scheme = "http://" if pinecone_host.startswith("http://") else "https://"
+        index_host = f"{scheme}{index_host}"
+    return index_host
 
 
 @dataclass

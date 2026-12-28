@@ -1,11 +1,58 @@
-from typing import TypedDict, Optional, Dict, Any
+from typing import Required, TypedDict
+import uuid
 
-class InvoiceState(TypedDict):
-    run_id: str
-    raw_invoice_text: str
-    extracted_data: Optional[Dict[str, Any]]
-    audit_result: Optional[Dict[str, Any]]
-    risk_result: Optional[Dict[str, Any]]
-    status: str
-    escalation_reason: Optional[str]
+from src.domain import WorkflowStatus
+
+
+class LineItemDict(TypedDict):
+    description: str
+    quantity: int
+    unit_price: float
+
+
+class ExtractedInvoiceDict(TypedDict):
+    vendor_id: str
+    po_number: str | None
+    line_items: list[LineItemDict]
+    total: float
+
+
+class AuditResultDict(TypedDict):
+    contract_compliant: bool
+    discrepancies: list[str]
+
+
+class RiskResultDict(TypedDict):
+    risk_score: int
+    flags: list[str]
+
+
+class InvoiceState(TypedDict, total=False):
+    thread_id: Required[str]
+    run_id: Required[str]
+    raw_invoice_text: Required[str]
+    extracted_data: ExtractedInvoiceDict | None
+    audit_result: AuditResultDict | None
+    risk_result: RiskResultDict | None
+    status: WorkflowStatus | str
+    escalation_reason: str | None
     retry_count: int
+
+
+def new_invoice_state(
+    thread_id: str,
+    raw_invoice_text: str,
+    *,
+    run_id: str | None = None,
+) -> InvoiceState:
+    return {
+        "thread_id": thread_id,
+        "run_id": run_id or str(uuid.uuid4()),
+        "raw_invoice_text": raw_invoice_text,
+        "extracted_data": None,
+        "audit_result": None,
+        "risk_result": None,
+        "status": WorkflowStatus.NEW.value,
+        "escalation_reason": None,
+        "retry_count": 0,
+    }

@@ -8,15 +8,16 @@ def search_vendor_contracts(
     resources: AppResources,
     vendor_id: str,
     query: str,
-    top_k: int = 2,
+    top_k: int | None = None,
 ) -> list[str]:
     """Semantically searches Pinecone for contract clauses matching a vendor."""
+    effective_top_k = top_k if top_k is not None else resources.settings.contract_search_top_k
     query_vec = resources.embeddings.embed_query(query)
     query_filter = {"vendor_id": {"$eq": vendor_id}}
     results = resources.pinecone_index.query(
         vector=query_vec,
         filter=query_filter,
-        top_k=top_k,
+        top_k=effective_top_k,
         include_metadata=True,
     )
     return [match["metadata"]["text"] for match in results["matches"]]
@@ -45,11 +46,11 @@ def get_purchase_order(resources: AppResources, po_number: str | None) -> dict |
 
 
 @observe(name="redis_idempotency_lock", as_type="span")
-def acquire_payment_lock(resources: AppResources, run_id: str) -> bool:
-    """Atomic Redis idempotency lock. Returns True if lock acquired, False if already paid."""
+def acquire_payment_lock(resources: AppResources, idempotency_key: str) -> bool:
+    """Atomic Redis idempotency lock. Returns True if lock acquired, False if already locked."""
     return bool(
         resources.redis.set(
-            f"payment:idempotency:{run_id}",
+            f"payment:idempotency:{idempotency_key}",
             "LOCKED",
             nx=True,
             ex=resources.settings.payment_lock_ttl_seconds,

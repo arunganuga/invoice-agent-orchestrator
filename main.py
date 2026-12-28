@@ -1,4 +1,4 @@
-import uuid
+import secrets
 
 from dotenv import load_dotenv
 
@@ -10,6 +10,7 @@ from langgraph.types import Command
 from src.config import configure_logging, load_settings
 from src.graph import build_graph
 from src.resources import create_resources
+from src.state import new_invoice_state
 
 
 def main() -> None:
@@ -20,7 +21,7 @@ def main() -> None:
         checkpointer.setup()
         app = build_graph(resources=resources, checkpointer=checkpointer)
 
-        thread_id = f"run-{uuid.uuid4().hex[:6]}"
+        thread_id = f"run-{secrets.token_hex(settings.thread_id_bytes)}"
         config = {"configurable": {"thread_id": thread_id}}
 
         messy_invoice = """
@@ -32,16 +33,7 @@ def main() -> None:
         Total Due: $4,500.00 (Net-30). Thanks!
         """
 
-        initial_state = {
-            "run_id": thread_id,
-            "raw_invoice_text": messy_invoice,
-            "extracted_data": None,
-            "audit_result": None,
-            "risk_result": None,
-            "status": "NEW",
-            "escalation_reason": None,
-            "retry_count": 0,
-        }
+        initial_state = new_invoice_state(thread_id=thread_id, raw_invoice_text=messy_invoice)
 
         print("--- Starting Workflow ---")
         for event in app.stream(initial_state, config=config):

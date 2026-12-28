@@ -2,6 +2,7 @@ from functools import partial
 
 from langgraph.graph import END, START, StateGraph
 
+from src.domain import WorkflowStatus
 from src.nodes import (
     audit_node,
     escalate_node,
@@ -25,13 +26,13 @@ def route_after_extract(state: InvoiceState, max_retries: int = 2) -> str | list
 
 def route_after_validation(state: InvoiceState) -> str:
     """Deterministic router: decides which downstream node runs next."""
-    if state["status"] == "APPROVED":
+    if state["status"] == WorkflowStatus.APPROVED:
         return "pay"
     return "escalate"
 
 
 def route_after_human_review(state: InvoiceState) -> str:
-    if state["status"] == "HUMAN_APPROVED":
+    if state["status"] == WorkflowStatus.HUMAN_APPROVED:
         return "pay"
     return "end"
 

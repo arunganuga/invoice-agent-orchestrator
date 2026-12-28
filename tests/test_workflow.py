@@ -1,15 +1,17 @@
 import os
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 os.environ["LANGFUSE_TRACING_ENABLED"] = "false"
+os.environ.setdefault("DATABASE_URL", "postgresql://user:pass@localhost:5432/test")
 
 from fastapi.testclient import TestClient
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
 
 import api
-from src.config import Settings
+from src.config import Settings, load_settings
+from src.domain import Decision, WorkflowStatus
 from src.graph import (
     build_graph,
     route_after_extract,
@@ -19,6 +21,7 @@ from src.graph import (
 from src.nodes import pay_node, validate_node
 from src.resources import AppResources
 from src.schemas import AuditResult, ExtractedInvoice, LineItem
+from src.state import new_invoice_state
 
 
 def make_mock_resources(
@@ -58,7 +61,7 @@ def make_mock_resources(
     )
 
     auditor_llm = MagicMock()
-    auditor_llm.invoke.return_value = audit or AuditResult(po_match=True, discrepancies=[])
+    auditor_llm.invoke.return_value = audit or AuditResult(contract_compliant=True, discrepancies=[])
 
     return AppResources(
         settings=settings,
@@ -87,81 +90,70 @@ class TestRouters(unittest.TestCase):
         )
 
     def test_route_after_validation(self):
-        self.assertEqual(route_after_validation({"status": "APPROVED"}), "pay")
-        self.assertEqual(route_after_validation({"status": "ESCALATE"}), "escalate")
+        self.assertEqual(route_after_validation({"status": WorkflowStatus.APPROVED}), "pay")
+        self.assertEqual(route_after_validation({"status": WorkflowStatus.ESCALATE}), "escalate")
 
     def test_route_after_human_review(self):
-        self.assertEqual(route_after_human_review({"status": "HUMAN_APPROVED"}), "pay")
-        self.assertEqual(route_after_human_review({"status": "REJECTED"}), "end")
+        self.assertEqual(route_after_human_review({"status": WorkflowStatus.HUMAN_APPROVED}), "pay")
+        self.assertEqual(route_after_human_review({"status": WorkflowStatus.REJECTED}), "end")
 
 
 class TestNodesAndGraph(unittest.TestCase):
     def test_validate_node_handles_missing_extracted_data(self):
         res = make_mock_resources()
         out = validate_node({"run_id": "r1", "extracted_data": None, "audit_result": None}, res)
-        self.assertEqual(out["status"], "ESCALATE")
+        self.assertEqual(out["status"], WorkflowStatus.ESCALATE)
 
     def test_validate_node_approves_valid_invoice(self):
         res = make_mock_resources()
         state = {
+            "thread_id": "t-2",
             "run_id": "r2",
             "extracted_data": {"po_number": "PO-1", "total": 3500.0},
-            "audit_result": {"po_match": True, "discrepancies": []},
+            "audit_result": {"contract_compliant": True, "discrepancies": []},
             "risk_result": {"risk_score": 12, "flags": []},
         }
         out = validate_node(state, res)
-        self.assertEqual(out["status"], "APPROVED")
+        self.assertEqual(out["status"], WorkflowStatus.APPROVED)
 
     def test_pay_node_blocks_duplicate(self):
         res = make_mock_resources(lock_acquired=False)
-        state = {"run_id": "dup-1", "extracted_data": {"vendor_id": "VEND-101", "total": 100.0}}
+        state = {
+            "thread_id": "t-dup",
+            "run_id": "dup-1",
+            "extracted_data": {"vendor_id": "VEND-101", "total": 100.0},
+        }
         out = pay_node(state, res)
-        self.assertEqual(out["status"], "DUPLICATE_BLOCKED")
+        self.assertEqual(out["status"], WorkflowStatus.DUPLICATE_BLOCKED)
+        res.redis.set.assert_called_once()
+        self.assertEqual(res.redis.set.call_args.args[0], "payment:idempotency:t-dup")
 
     def test_graph_auto_approve_flow(self):
         res = make_mock_resources()
         graph = build_graph(res, checkpointer=MemorySaver())
         config = {"configurable": {"thread_id": "t-auto"}}
-        result = graph.invoke(
-            {
-                "run_id": "t-auto",
-                "raw_invoice_text": "Invoice for VEND-101 PO-9002 $3500",
-                "extracted_data": None,
-                "audit_result": None,
-                "risk_result": None,
-                "status": "NEW",
-                "escalation_reason": None,
-                "retry_count": 0,
-            },
-            config=config,
-        )
-        self.assertEqual(result["status"], "PAID")
+        initial = new_invoice_state("t-auto", "Invoice for VEND-101 PO-9002 $3500")
+        self.assertEqual(initial["thread_id"], "t-auto")
+        self.assertNotEqual(initial["run_id"], initial["thread_id"])
+        result = graph.invoke(initial, config=config)
+        self.assertEqual(result["status"], WorkflowStatus.PAID)
 
     def test_graph_escalate_interrupt_and_resume(self):
         res = make_mock_resources(
-            audit=AuditResult(po_match=False, discrepancies=["Rush surcharge exceeds $500 cap"])
+            audit=AuditResult(contract_compliant=False, discrepancies=["Rush surcharge exceeds $500 cap"])
         )
         graph = build_graph(res, checkpointer=MemorySaver())
         config = {"configurable": {"thread_id": "t-hitl"}}
         graph.invoke(
-            {
-                "run_id": "t-hitl",
-                "raw_invoice_text": "Invoice with rush surcharge",
-                "extracted_data": None,
-                "audit_result": None,
-                "risk_result": None,
-                "status": "NEW",
-                "escalation_reason": None,
-                "retry_count": 0,
-            },
+            new_invoice_state("t-hitl", "Invoice with rush surcharge"),
             config=config,
         )
         snap = graph.get_state(config)
         self.assertTrue(bool(snap.next))
         self.assertEqual(snap.tasks[0].interrupts[0].value["discrepancies"], ["Rush surcharge exceeds $500 cap"])
 
-        resumed = graph.invoke(Command(resume="approve"), config=config)
-        self.assertEqual(resumed["status"], "PAID")
+        resumed = graph.invoke(Command(resume=Decision.APPROVE.value), config=config)
+        self.assertEqual(resumed["status"], WorkflowStatus.PAID)
 
 
 class TestApiEndpoints(unittest.TestCase):
@@ -193,6 +185,35 @@ class TestApiEndpoints(unittest.TestCase):
     def test_resume_invalid_decision_returns_422(self):
         r = self.client.post("/threads/t-1/resume", json={"decision": "maybe"})
         self.assertEqual(r.status_code, 422)
+
+    def test_run_exceeding_max_invoice_chars_returns_422(self):
+        self.res.settings.max_invoice_chars = 10
+        r = self.client.post("/threads/t-1/run", json={"raw_invoice_text": "x" * 11})
+        self.assertEqual(r.status_code, 422)
+
+
+class TestSettings(unittest.TestCase):
+    def test_parses_comma_separated_cors_and_env_types(self):
+        env = {
+            "DATABASE_URL": "postgresql://user:pass@localhost:5432/test",
+            "CORS_ORIGINS": "http://localhost:5173, https://app.example.com",
+            "LOG_LEVEL": "debug",
+            "LLM_TIMEOUT_SECONDS": "30",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            cfg = load_settings()
+        self.assertEqual(cfg.cors_origins, ["http://localhost:5173", "https://app.example.com"])
+        self.assertEqual(cfg.log_level, "DEBUG")
+        self.assertEqual(cfg.llm_timeout_seconds, 30)
+
+    def test_invalid_int_env_raises_runtime_error(self):
+        env = {
+            "DATABASE_URL": "postgresql://user:pass@localhost:5432/test",
+            "LLM_TIMEOUT_SECONDS": "not-a-number",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            with self.assertRaises(RuntimeError):
+                load_settings()
 
 
 if __name__ == "__main__":

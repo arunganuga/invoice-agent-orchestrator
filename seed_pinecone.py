@@ -1,10 +1,9 @@
-import os
-
 from dotenv import load_dotenv
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from pinecone import Pinecone, ServerlessSpec
 
-from src.config import resolve_pinecone_index_host
+from src.config import load_settings
+from src.resources import resolve_pinecone_index_host
 
 CLAUSES = [
     {
@@ -27,28 +26,25 @@ CLAUSES = [
 
 def main() -> None:
     load_dotenv()
+    settings = load_settings()
 
-    index_name = os.getenv("PINECONE_INDEX_NAME", "vendor-contracts")
-    pinecone_host = os.getenv("PINECONE_HOST", "http://localhost:5080")
-    embedding_model = os.getenv("EMBEDDING_MODEL", "models/gemini-embedding-001")
-
-    pc = Pinecone(api_key=os.getenv("PINECONE_API_KEY", "pclocal"), host=pinecone_host)
-    embeddings = GoogleGenerativeAIEmbeddings(model=embedding_model)
+    pc = Pinecone(api_key=settings.pinecone_api_key, host=settings.pinecone_host)
+    embeddings = GoogleGenerativeAIEmbeddings(model=settings.embedding_model)
 
     vectors_raw = embeddings.embed_documents([c["text"] for c in CLAUSES])
     dim = len(vectors_raw[0])
 
     existing = [idx["name"] for idx in pc.list_indexes()]
-    if index_name not in existing:
-        print(f"Creating index '{index_name}' (dim={dim})...")
+    if settings.pinecone_index_name not in existing:
+        print(f"Creating index '{settings.pinecone_index_name}' (dim={dim})...")
         pc.create_index(
-            name=index_name,
+            name=settings.pinecone_index_name,
             dimension=dim,
             metric="cosine",
             spec=ServerlessSpec(cloud="aws", region="us-east-1"),
         )
 
-    index_host = resolve_pinecone_index_host(pc, index_name, pinecone_host)
+    index_host = resolve_pinecone_index_host(pc, settings.pinecone_index_name, settings.pinecone_host)
     index = pc.Index(host=index_host)
 
     records = [

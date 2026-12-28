@@ -53,7 +53,7 @@ invoice-agent-orchestrator/
 ├── api.py               # FastAPI server with lifespan ConnectionPool & PostgresSaver
 ├── main.py              # CLI runner with interactive human-in-the-loop resume
 ├── docker-compose.yml   # Local Postgres, Redis, and Pinecone Local services
-├── seed_postgress.py    # Seeds sample purchase_orders rows in PostgreSQL
+├── seed_postgres.py    # Seeds sample purchase_orders rows in PostgreSQL
 ├── seed_pinecone.py     # Embeds and upserts sample vendor contract clauses
 ├── test_gemini.py       # Quick Gemini connectivity smoke test
 ├── pyproject.toml       # Project dependencies (uv)
@@ -119,7 +119,7 @@ uv sync
 ### 5. Seed sample data
 ```bash
 # Seed PostgreSQL purchase_orders (PO-8841, PO-9002 for VEND-101)
-uv run python seed_postgress.py
+uv run python seed_postgres.py
 
 # Seed Pinecone Local vendor-contracts index with sample VEND-101 clauses
 uv run python seed_pinecone.py
@@ -186,7 +186,7 @@ Other available npm scripts in `invoice-agent-ui/`:
 ## Database Tables
 
 - **`workflow_threads`** (created by `api.py` on startup): lightweight metadata for listing threads (`thread_id`, `title`, `status`, `created_at`).
-- **`purchase_orders`** (created by `seed_postgress.py`): sample ERP purchase orders (`po_number`, `vendor_id`, `max_amount`, `status`).
+- **`purchase_orders`** (created by `seed_postgres.py`): sample ERP purchase orders (`po_number`, `vendor_id`, `max_amount`, `status`).
 - **LangGraph checkpoint tables** (created by `checkpointer.setup()`): `checkpoints`, `checkpoint_blobs`, `checkpoint_writes`, and `checkpoint_migrations`.
 
 ---
