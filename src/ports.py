@@ -1,0 +1,29 @@
+from typing import Protocol
+
+from src.schemas import AuditResult, ExtractedInvoice, PurchaseOrder
+from src.state import ExtractedInvoiceDict
+
+
+class InvoiceExtractor(Protocol):
+    def extract(self, raw_text: str, attempt: int) -> ExtractedInvoice: ...
+
+
+class ContractAuditor(Protocol):
+    def audit(
+        self,
+        invoice: ExtractedInvoiceDict,
+        po_record: PurchaseOrder | None,
+        clauses: list[str],
+    ) -> AuditResult: ...
+
+
+class PurchaseOrderRepository(Protocol):
+    def get(self, po_number: str | None) -> PurchaseOrder | None: ...
+
+
+class ContractSearch(Protocol):
+    def search(self, vendor_id: str, query: str, top_k: int) -> list[str]: ...
+
+
+class PaymentLock(Protocol):
+    def acquire(self, idempotency_key: str) -> bool: ...

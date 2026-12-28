@@ -15,9 +15,9 @@ from langgraph.types import Command
 from pydantic import BaseModel, Field, field_validator
 
 from src.config import configure_logging, load_settings
+from src.container import AppContainer, create_container
 from src.domain import Decision, WorkflowStatus
 from src.graph import build_graph
-from src.resources import AppResources, create_resources
 from src.state import new_invoice_state
 
 logger = logging.getLogger(__name__)
@@ -28,8 +28,8 @@ settings = load_settings()
 async def lifespan(app: FastAPI):
     configure_logging(settings.log_level)
 
-    with create_resources(settings) as resources:
-        with resources.db_pool.connection() as conn:
+    with create_container(settings) as container:
+        with container.db_pool.connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """CREATE TABLE IF NOT EXISTS workflow_threads (
@@ -43,9 +43,12 @@ async def lifespan(app: FastAPI):
 
         with PostgresSaver.from_conn_string(settings.database_url) as checkpointer:
             checkpointer.setup()
-            app.state.resources = resources
+            app.state.container = container
             app.state.checkpointer = checkpointer
-            app.state.graph_app = build_graph(resources=resources, checkpointer=checkpointer)
+            app.state.graph_app = build_graph(
+                deps=container.graph_deps,
+                checkpointer=checkpointer,
+            )
             logger.info("Invoice Agent Orchestrator API started.")
             try:
                 yield
@@ -65,8 +68,8 @@ app.add_middleware(
 )
 
 
-def get_resources(request: Request) -> AppResources:
-    return request.app.state.resources
+def get_container(request: Request) -> AppContainer:
+    return request.app.state.container
 
 
 def get_checkpointer(request: Request) -> PostgresSaver:
@@ -96,16 +99,16 @@ class ResumeReq(BaseModel):
         return value
 
 
-def _ensure_thread_exists(resources: AppResources, thread_id: str) -> None:
-    with resources.db_pool.connection() as conn:
+def _ensure_thread_exists(container: AppContainer, thread_id: str) -> None:
+    with container.db_pool.connection() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT 1 FROM workflow_threads WHERE thread_id=%s", (thread_id,))
             if cur.fetchone() is None:
                 raise HTTPException(status_code=404, detail=f"Thread '{thread_id}' not found")
 
 
-def _update_thread_status(resources: AppResources, thread_id: str, status: str) -> None:
-    with resources.db_pool.connection() as conn:
+def _update_thread_status(container: AppContainer, thread_id: str, status: str) -> None:
+    with container.db_pool.connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 "UPDATE workflow_threads SET status=%s WHERE thread_id=%s",
@@ -142,10 +145,10 @@ def health():
 
 
 @app.get("/ready")
-def ready(resources: AppResources = Depends(get_resources)):
+def ready(container: AppContainer = Depends(get_container)):
     checks = {"postgres": False, "redis": False}
     try:
-        with resources.db_pool.connection() as conn:
+        with container.db_pool.connection() as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT 1")
                 checks["postgres"] = cur.fetchone() == (1,)
@@ -153,7 +156,7 @@ def ready(resources: AppResources = Depends(get_resources)):
         logger.exception("Postgres readiness check failed")
 
     try:
-        checks["redis"] = bool(resources.redis.ping())
+        checks["redis"] = bool(container.redis.ping())
     except Exception:
         logger.exception("Redis readiness check failed")
 
@@ -164,8 +167,8 @@ def ready(resources: AppResources = Depends(get_resources)):
 
 
 @app.get("/threads")
-def list_threads(resources: AppResources = Depends(get_resources)):
-    with resources.db_pool.connection() as conn:
+def list_threads(container: AppContainer = Depends(get_container)):
+    with container.db_pool.connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT thread_id, title, status, created_at "
@@ -183,9 +186,9 @@ def list_threads(resources: AppResources = Depends(get_resources)):
 
 
 @app.post("/threads")
-def create_thread(req: CreateThreadReq, resources: AppResources = Depends(get_resources)):
-    thread_id = f"thread-{secrets.token_hex(resources.settings.thread_id_bytes)}"
-    with resources.db_pool.connection() as conn:
+def create_thread(req: CreateThreadReq, container: AppContainer = Depends(get_container)):
+    thread_id = f"thread-{secrets.token_hex(container.settings.thread_id_bytes)}"
+    with container.db_pool.connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 "INSERT INTO workflow_threads(thread_id, title, status) VALUES(%s, %s, %s)",
@@ -199,11 +202,11 @@ def create_thread(req: CreateThreadReq, resources: AppResources = Depends(get_re
 @app.delete("/threads/{thread_id}")
 def delete_thread(
     thread_id: str,
-    resources: AppResources = Depends(get_resources),
+    container: AppContainer = Depends(get_container),
     checkpointer: PostgresSaver = Depends(get_checkpointer),
 ):
-    _ensure_thread_exists(resources, thread_id)
-    with resources.db_pool.connection() as conn:
+    _ensure_thread_exists(container, thread_id)
+    with container.db_pool.connection() as conn:
         with conn.cursor() as cur:
             cur.execute("DELETE FROM workflow_threads WHERE thread_id=%s", (thread_id,))
         conn.commit()
@@ -215,10 +218,10 @@ def delete_thread(
 @app.get("/threads/{thread_id}")
 def get_thread(
     thread_id: str,
-    resources: AppResources = Depends(get_resources),
+    container: AppContainer = Depends(get_container),
     graph_app=Depends(get_graph),
 ) -> dict:
-    _ensure_thread_exists(resources, thread_id)
+    _ensure_thread_exists(container, thread_id)
     return _get_thread_snapshot(graph_app, thread_id)
 
 
@@ -226,15 +229,15 @@ def get_thread(
 def run_thread(
     thread_id: str,
     req: RunInvoiceReq,
-    resources: AppResources = Depends(get_resources),
+    container: AppContainer = Depends(get_container),
     graph_app=Depends(get_graph),
 ):
-    if len(req.raw_invoice_text) > resources.settings.max_invoice_chars:
+    if len(req.raw_invoice_text) > container.settings.max_invoice_chars:
         raise HTTPException(
             status_code=422,
-            detail=f"raw_invoice_text exceeds max length of {resources.settings.max_invoice_chars} characters",
+            detail=f"raw_invoice_text exceeds max length of {container.settings.max_invoice_chars} characters",
         )
-    _ensure_thread_exists(resources, thread_id)
+    _ensure_thread_exists(container, thread_id)
     langfuse_handler = CallbackHandler()
     config = {
         "configurable": {"thread_id": thread_id},
@@ -250,7 +253,7 @@ def run_thread(
         raise HTTPException(status_code=500, detail="Workflow execution failed") from exc
 
     result = _get_thread_snapshot(graph_app, thread_id)
-    _update_thread_status(resources, thread_id, result["status"])
+    _update_thread_status(container, thread_id, result["status"])
     return result
 
 
@@ -258,10 +261,10 @@ def run_thread(
 def resume_thread(
     thread_id: str,
     req: ResumeReq,
-    resources: AppResources = Depends(get_resources),
+    container: AppContainer = Depends(get_container),
     graph_app=Depends(get_graph),
 ):
-    _ensure_thread_exists(resources, thread_id)
+    _ensure_thread_exists(container, thread_id)
 
     current = _get_thread_snapshot(graph_app, thread_id)
     if current["interrupt"] is None:
@@ -281,5 +284,5 @@ def resume_thread(
         raise HTTPException(status_code=500, detail="Workflow resume failed") from exc
 
     result = _get_thread_snapshot(graph_app, thread_id)
-    _update_thread_status(resources, thread_id, result["status"])
+    _update_thread_status(container, thread_id, result["status"])
     return result

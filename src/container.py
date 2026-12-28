@@ -1,41 +1,38 @@
 from contextlib import contextmanager
 from dataclasses import dataclass
 import logging
-from typing import Any, Iterator
+from typing import Iterator
 
 from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
 from pinecone import Pinecone
 from psycopg_pool import ConnectionPool
 import redis
 
+from src.adapters import (
+    GeminiContractAuditor,
+    GeminiInvoiceExtractor,
+    PineconeContractSearch,
+    PostgresPurchaseOrderRepository,
+    RedisPaymentLock,
+    resolve_pinecone_index_host,
+)
 from src.config import Settings, load_settings
-from src.schemas import AuditResult, ExtractedInvoice
+from src.graph import GraphDeps
 
 logger = logging.getLogger(__name__)
 
 
-def resolve_pinecone_index_host(pc: Pinecone, index_name: str, pinecone_host: str) -> str:
-    index_host = pc.describe_index(name=index_name).host
-    if not index_host.startswith(("http://", "https://")):
-        scheme = "http://" if pinecone_host.startswith("http://") else "https://"
-        index_host = f"{scheme}{index_host}"
-    return index_host
-
-
 @dataclass
-class AppResources:
+class AppContainer:
     settings: Settings
     db_pool: ConnectionPool
     redis: redis.Redis
-    pinecone_index: Any
-    embeddings: GoogleGenerativeAIEmbeddings
-    extractor_llm: Any
-    auditor_llm: Any
+    graph_deps: GraphDeps
 
 
 @contextmanager
-def create_resources(settings: Settings | None = None) -> Iterator[AppResources]:
-    """Initialize and manage all stateful clients/pools with fail-fast startup and clean teardown."""
+def create_container(settings: Settings | None = None) -> Iterator[AppContainer]:
+    """Composition root: builds concrete adapters from Settings and manages client lifecycles."""
     cfg = settings or load_settings()
 
     logger.info("Initializing Postgres connection pool...")
@@ -67,14 +64,23 @@ def create_resources(settings: Settings | None = None) -> Iterator[AppResources]
                 max_retries=cfg.llm_max_retries,
             )
 
-            yield AppResources(
+            graph_deps = GraphDeps(
+                extractor=GeminiInvoiceExtractor(llm),
+                auditor=GeminiContractAuditor(llm),
+                po_repo=PostgresPurchaseOrderRepository(db_pool),
+                contract_search=PineconeContractSearch(pinecone_index, embeddings),
+                payment_lock=RedisPaymentLock(redis_client, cfg.payment_lock_ttl_seconds),
+                contract_search_top_k=cfg.contract_search_top_k,
+                max_extraction_retries=cfg.max_extraction_retries,
+                auto_approve_max_risk_score=cfg.auto_approve_max_risk_score,
+                auto_approve_max_total=cfg.auto_approve_max_total,
+            )
+
+            yield AppContainer(
                 settings=cfg,
                 db_pool=db_pool,
                 redis=redis_client,
-                pinecone_index=pinecone_index,
-                embeddings=embeddings,
-                extractor_llm=llm.with_structured_output(ExtractedInvoice),
-                auditor_llm=llm.with_structured_output(AuditResult),
+                graph_deps=graph_deps,
             )
         finally:
             logger.info("Closing Redis client...")

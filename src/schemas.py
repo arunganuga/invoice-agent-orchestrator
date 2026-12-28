@@ -12,6 +12,13 @@ class ExtractedInvoice(BaseModel):
     line_items: list[LineItem] = Field(description="All billed line items")
     total: float = Field(description="Total invoice amount in USD")
 
+class PurchaseOrder(BaseModel):
+    po_number: str
+    vendor_id: str
+    max_amount: float
+    status: str
+
+
 class AuditResult(BaseModel):
     contract_compliant: bool = Field(
         description="True if all line items comply with the PO and contract clauses, False otherwise"

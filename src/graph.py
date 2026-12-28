@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from functools import partial
 
 from langgraph.graph import END, START, StateGraph
@@ -11,8 +12,27 @@ from src.nodes import (
     risk_node,
     validate_node,
 )
-from src.resources import AppResources
+from src.ports import (
+    ContractAuditor,
+    ContractSearch,
+    InvoiceExtractor,
+    PaymentLock,
+    PurchaseOrderRepository,
+)
 from src.state import InvoiceState
+
+
+@dataclass(frozen=True)
+class GraphDeps:
+    extractor: InvoiceExtractor
+    auditor: ContractAuditor
+    po_repo: PurchaseOrderRepository
+    contract_search: ContractSearch
+    payment_lock: PaymentLock
+    contract_search_top_k: int = 2
+    max_extraction_retries: int = 2
+    auto_approve_max_risk_score: int = 20
+    auto_approve_max_total: float = 10000.0
 
 
 def route_after_extract(state: InvoiceState, max_retries: int = 2) -> str | list[str]:
@@ -37,19 +57,35 @@ def route_after_human_review(state: InvoiceState) -> str:
     return "end"
 
 
-def build_graph(resources: AppResources, checkpointer=None):
+def build_graph(deps: GraphDeps, checkpointer=None):
     builder = StateGraph(InvoiceState)
-    builder.add_node("extract", partial(extract_node, resources=resources))
-    builder.add_node("audit", partial(audit_node, resources=resources))
+    builder.add_node("extract", partial(extract_node, extractor=deps.extractor))
+    builder.add_node(
+        "audit",
+        partial(
+            audit_node,
+            po_repo=deps.po_repo,
+            contract_search=deps.contract_search,
+            auditor=deps.auditor,
+            top_k=deps.contract_search_top_k,
+        ),
+    )
     builder.add_node("risk", risk_node)
-    builder.add_node("validate", partial(validate_node, resources=resources))
-    builder.add_node("pay", partial(pay_node, resources=resources))
+    builder.add_node(
+        "validate",
+        partial(
+            validate_node,
+            max_risk_score=deps.auto_approve_max_risk_score,
+            max_total=deps.auto_approve_max_total,
+        ),
+    )
+    builder.add_node("pay", partial(pay_node, payment_lock=deps.payment_lock))
     builder.add_node("escalate", escalate_node)
 
     builder.add_edge(START, "extract")
     builder.add_conditional_edges(
         "extract",
-        partial(route_after_extract, max_retries=resources.settings.max_extraction_retries),
+        partial(route_after_extract, max_retries=deps.max_extraction_retries),
         {"extract": "extract", "audit": "audit", "risk": "risk", "validate": "validate"},
     )
 

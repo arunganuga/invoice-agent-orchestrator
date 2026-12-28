@@ -8,8 +8,8 @@ from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.types import Command
 
 from src.config import configure_logging, load_settings
+from src.container import create_container
 from src.graph import build_graph
-from src.resources import create_resources
 from src.state import new_invoice_state
 
 
@@ -17,9 +17,9 @@ def main() -> None:
     settings = load_settings()
     configure_logging(settings.log_level)
 
-    with create_resources(settings) as resources, PostgresSaver.from_conn_string(settings.database_url) as checkpointer:
+    with create_container(settings) as container, PostgresSaver.from_conn_string(settings.database_url) as checkpointer:
         checkpointer.setup()
-        app = build_graph(resources=resources, checkpointer=checkpointer)
+        app = build_graph(deps=container.graph_deps, checkpointer=checkpointer)
 
         thread_id = f"run-{secrets.token_hex(settings.thread_id_bytes)}"
         config = {"configurable": {"thread_id": thread_id}}
