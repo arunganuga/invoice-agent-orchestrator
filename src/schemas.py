@@ -7,7 +7,7 @@ class LineItem(BaseModel):
     unit_price: float = Field(description="Price per unit in USD")
 
 class ExtractedInvoice(BaseModel):
-    vendor_id: str= Field(desciption="Vendor identifier or name , e.g VEND-101 or 'ACME CORP'")
+    vendor_id: str= Field(description="Vendor identifier or name , e.g VEND-101 or 'ACME CORP'")
     po_number: Optional[str]=Field(None, description="Purchase Order number if available")
     line_items: list[LineItem] = Field(description="All billed line items")
     total: float = Field(description="Total invoice amount in USD")

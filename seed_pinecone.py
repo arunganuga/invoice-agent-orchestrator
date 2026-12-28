@@ -1,18 +1,12 @@
 import os
+
 from dotenv import load_dotenv
-from pinecone import Pinecone, ServerlessSpec
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
+from pinecone import Pinecone, ServerlessSpec
 
-load_dotenv()
+from src.config import resolve_pinecone_index_host
 
-INDEX_NAME = "vendor-contracts"
-PINECONE_HOST = os.getenv("PINECONE_HOST", "http://localhost:5080")
-
-pc = Pinecone(api_key=os.getenv("PINECONE_API_KEY", "pclocal"), host=PINECONE_HOST)
-embeddings = GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-001")
-
-# Sample contract clauses for VEND-101 (Acme Corp)
-clauses = [
+CLAUSES = [
     {
         "id": "vend-101-c1",
         "text": "Standard pricing for Cloud Server Racks is $350.00 per unit for orders under 50 units.",
@@ -30,35 +24,45 @@ clauses = [
     },
 ]
 
-vectors_raw = embeddings.embed_documents([c["text"] for c in clauses])
-dim = len(vectors_raw[0])
 
-# 3. Create index if it doesn't exist
-existing = [idx["name"] for idx in pc.list_indexes()]
-if INDEX_NAME not in existing:
-    print(f"Creating index '{INDEX_NAME}' (dim={dim})...")
-    pc.create_index(
-        name=INDEX_NAME,
-        dimension=dim,
-        metric="cosine",
-        spec=ServerlessSpec(cloud="aws", region="us-east-1"),
-    )
+def main() -> None:
+    load_dotenv()
 
-# 4. Upsert contract clauses with metadata
-index_host = pc.describe_index(INDEX_NAME).host
-if not index_host.startswith(("http://", "https://")):
-    scheme = "http://" if PINECONE_HOST.startswith("http://") else "https://"
-    index_host = f"{scheme}{index_host}"
-index = pc.Index(host=index_host)
+    index_name = os.getenv("PINECONE_INDEX_NAME", "vendor-contracts")
+    pinecone_host = os.getenv("PINECONE_HOST", "http://localhost:5080")
+    embedding_model = os.getenv("EMBEDDING_MODEL", "models/gemini-embedding-001")
 
-records = [
-    {
-        "id": c["id"],
-        "values": vec,
-        "metadata": {"vendor_id": c["vendor_id"], "text": c["text"]},
-    }
-    for c, vec in zip(clauses, vectors_raw)
-]
+    pc = Pinecone(api_key=os.getenv("PINECONE_API_KEY", "pclocal"), host=pinecone_host)
+    embeddings = GoogleGenerativeAIEmbeddings(model=embedding_model)
 
-index.upsert(vectors=records)
-print(f"Seeded {len(records)} contract clauses into Pinecone Local!")
+    vectors_raw = embeddings.embed_documents([c["text"] for c in CLAUSES])
+    dim = len(vectors_raw[0])
+
+    existing = [idx["name"] for idx in pc.list_indexes()]
+    if index_name not in existing:
+        print(f"Creating index '{index_name}' (dim={dim})...")
+        pc.create_index(
+            name=index_name,
+            dimension=dim,
+            metric="cosine",
+            spec=ServerlessSpec(cloud="aws", region="us-east-1"),
+        )
+
+    index_host = resolve_pinecone_index_host(pc, index_name, pinecone_host)
+    index = pc.Index(host=index_host)
+
+    records = [
+        {
+            "id": c["id"],
+            "values": vec,
+            "metadata": {"vendor_id": c["vendor_id"], "text": c["text"]},
+        }
+        for c, vec in zip(CLAUSES, vectors_raw)
+    ]
+
+    index.upsert(vectors=records)
+    print(f"Seeded {len(records)} contract clauses into Pinecone Local!")
+
+
+if __name__ == "__main__":
+    main()
