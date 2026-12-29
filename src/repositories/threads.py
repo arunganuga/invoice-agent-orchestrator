@@ -5,7 +5,8 @@ from typing import Protocol
 
 from psycopg_pool import ConnectionPool
 
-from src.domain import InvalidTransitionError, ThreadNotFoundError, WorkflowStatus
+from src.core.errors import InvalidTransitionError, ThreadNotFoundError
+from src.domain.enums import WorkflowStatus
 
 
 @dataclass(frozen=True)

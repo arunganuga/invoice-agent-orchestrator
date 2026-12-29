@@ -2,8 +2,8 @@ from dotenv import load_dotenv
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from pinecone import Pinecone, ServerlessSpec
 
-from src.config import load_settings
 from src.adapters.pinecone_search import resolve_pinecone_index_host
+from src.core.config import load_settings
 
 CLAUSES = [
     {

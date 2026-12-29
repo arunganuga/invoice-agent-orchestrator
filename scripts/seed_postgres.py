@@ -1,7 +1,7 @@
 from dotenv import load_dotenv
 import psycopg
 
-from src.config import load_settings
+from src.core.config import load_settings
 
 
 def main() -> None:

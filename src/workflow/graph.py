@@ -4,8 +4,16 @@ from functools import partial
 
 from langgraph.graph import END, START, StateGraph
 
-from src.domain import WorkflowStatus
-from src.nodes import (
+from src.domain.enums import WorkflowStatus
+from src.domain.ports import (
+    ContractAuditor,
+    ContractSearch,
+    InvoiceExtractor,
+    PaymentLock,
+    PurchaseOrderRepository,
+)
+from src.domain.rules import DEFAULT_RULES, Rule, ValidationContext
+from src.workflow.nodes import (
     audit_node,
     escalate_node,
     extract_node,
@@ -13,15 +21,7 @@ from src.nodes import (
     risk_node,
     validate_node,
 )
-from src.ports import (
-    ContractAuditor,
-    ContractSearch,
-    InvoiceExtractor,
-    PaymentLock,
-    PurchaseOrderRepository,
-)
-from src.rules import DEFAULT_RULES, Rule, ValidationContext
-from src.state import InvoiceState
+from src.workflow.state import InvoiceState
 
 
 @dataclass(frozen=True)

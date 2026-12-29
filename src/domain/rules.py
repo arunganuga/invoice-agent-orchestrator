@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from typing import Protocol
 
-from src.state import InvoiceState
+from src.workflow.state import InvoiceState
 
 
 @dataclass(frozen=True)

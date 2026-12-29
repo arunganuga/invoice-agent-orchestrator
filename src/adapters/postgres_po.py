@@ -1,7 +1,7 @@
 from langfuse import observe
 from psycopg_pool import ConnectionPool
 
-from src.schemas import PurchaseOrder
+from src.domain.schemas import PurchaseOrder
 
 
 class PostgresPurchaseOrderRepository:

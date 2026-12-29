@@ -12,7 +12,7 @@ It ingests unstructured invoice text, extracts structured fields with configurab
 flowchart LR
     UI["React SPA (Vite)"]
 
-    subgraph API["FastAPI Process (api.py)"]
+    subgraph API["FastAPI Process (src/api/)"]
         Routes["HTTP Routes (202 Async)"]
         ApiSvc["WorkflowService"]
         ApiRepo["PostgresThreadRepository"]
@@ -22,12 +22,12 @@ flowchart LR
         ApiSvc --> QueueAdapter
     end
 
-    subgraph Worker["Arq Worker Process (worker.py)"]
+    subgraph Worker["Arq Worker Process (src/worker/)"]
         ArqJobs["run / resume Jobs"]
         WorkerSvc["WorkflowService"]
         Graph["LangGraph StateGraph"]
         Rules["Validation Rules Engine (8 Rules)"]
-        Ports["Protocol Ports (src/ports.py)"]
+        Ports["Protocol Ports (src/domain/ports.py)"]
         Adapters["Concrete Adapters (src/adapters/)"]
         ArqJobs --> WorkerSvc
         WorkerSvc --> Graph
@@ -79,7 +79,7 @@ flowchart TD
     pay -->|"PAID / DUPLICATE_BLOCKED"| END
 ```
 
-- **Separation of Concerns (LLM vs. Deterministic Code)**: `GeminiContractAuditor` (`PROMPT_VERSION = "v2"`) evaluates **only** unstructured vendor contract clauses. All arithmetic and structured checks (`PoPresent`, `PoExistsAndOpen`, `PoVendorMatchesInvoice`, `TotalWithinPoMaxAmount`, `LineItemsSumToTotal`, `TotalBelowAutoApproveLimit`, `ContractCompliant`, `RiskBelowThreshold`) run deterministically in `src/rules.py`, aggregating every failure reason for human reviewers.
+- **Separation of Concerns (LLM vs. Deterministic Code)**: `GeminiContractAuditor` (`PROMPT_VERSION = "v2"`) evaluates **only** unstructured vendor contract clauses. All arithmetic and structured checks (`PoPresent`, `PoExistsAndOpen`, `PoVendorMatchesInvoice`, `TotalWithinPoMaxAmount`, `LineItemsSumToTotal`, `TotalBelowAutoApproveLimit`, `ContractCompliant`, `RiskBelowThreshold`) run deterministically in `src/domain/rules.py`, aggregating every failure reason for human reviewers.
 - **Pooled Checkpointing**: `PostgresSaver(conn=db_pool)` shares the `psycopg_pool.ConnectionPool` (`autocommit=True`, `prepare_threshold=0`, `row_factory=dict_row`) and saves state after every graph superstep, powering both durable pause/resume and live UI step progress (`active_nodes`).
 - **Idempotency**: `RedisPaymentLock` acquires an atomic Redis lock (`SET payment:idempotency:{thread_id} LOCKED NX EX <ttl>`) while `WorkflowService` enforces row-locked state-machine transitions (`409 Conflict` on duplicate runs).
 
@@ -93,10 +93,10 @@ flowchart TD
 sequenceDiagram
     actor User
     participant UI as React UI
-    participant API as FastAPI (api.py)
+    participant API as FastAPI (src/api)
     participant PG as PostgreSQL
     participant Redis as Redis / Arq
-    participant Worker as Arq Worker (worker.py)
+    participant Worker as Arq Worker (src/worker)
     participant AI as Gemini & Pinecone
 
     User->>UI: Submit invoice
@@ -136,10 +136,10 @@ sequenceDiagram
 sequenceDiagram
     actor Reviewer
     participant UI as React UI
-    participant API as FastAPI (api.py)
+    participant API as FastAPI (src/api)
     participant PG as PostgreSQL
     participant Redis as Redis / Arq
-    participant Worker as Arq Worker (worker.py)
+    participant Worker as Arq Worker (src/worker)
 
     Note over Worker: validate_node collects all rule failures (e.g. PO overrun + surcharge cap)
     Worker->>Worker: escalate_node calls LangGraph interrupt(discrepancies)
@@ -238,35 +238,45 @@ sequenceDiagram
 
 ```text
 invoice-agent-orchestrator/
-├── api.py                      # Thin FastAPI routes, lifespan Arq pool & AppContainer
-├── worker.py                   # Arq Redis background worker entrypoint
-├── main.py                     # CLI runner reusing create_container()
-├── alembic.ini                 # Alembic migration config
 ├── alembic/
 │   ├── env.py                  # Loads Settings.database_url for migrations
 │   └── versions/               # 0001 workflow_threads, 0002 workflow_decisions, 0003 error_message
+├── alembic.ini                 # Alembic migration config
 ├── docker-compose.yml          # Local Postgres, Redis, and Pinecone Local services
-├── seed_postgres.py            # Seeds sample purchase_orders rows in PostgreSQL
-├── seed_pinecone.py            # Embeds and upserts sample vendor contract clauses
 ├── pyproject.toml              # Project dependencies (uv)
 ├── invoice-agent-ui/           # React + Vite SPA with live 1s polling & HITL UI
 │   └── src/App.jsx
+├── scripts/
+│   ├── demo_cli.py             # Interactive CLI runner reusing create_container()
+│   ├── seed_postgres.py        # Seeds sample purchase_orders rows in PostgreSQL
+│   └── seed_pinecone.py        # Embeds and upserts sample vendor contract clauses
 ├── tests/
 │   └── test_workflow.py        # Offline unit tests using in-memory fakes (33 tests)
 └── src/
-    ├── config.py               # pydantic-settings BaseSettings & logging setup
-    ├── domain.py               # WorkflowStatus & Decision StrEnums + domain errors
-    ├── schemas.py              # Pydantic models (LineItem, ExtractedInvoice, PurchaseOrder, AuditResult)
-    ├── state.py                # Typed InvoiceState, sub-dicts, and new_invoice_state() factory
-    ├── prompts.py              # Versioned system/human prompt templates (v2)
-    ├── ports.py                # Narrow Protocol interfaces (Extractor, Auditor, PORepo, Search, Lock, JobQueue)
-    ├── rules.py                # Pluggable deterministic & compliance validation rules engine
-    ├── nodes.py                # Graph nodes receiving narrow protocol/rule dependencies
-    ├── graph.py                # GraphDeps & StateGraph builder/routers
-    ├── container.py            # Composition root managing pooled clients, adapters, checkpointer & services
+    ├── core/                   # App-wide config, DI container & errors
+    │   ├── config.py           # pydantic-settings BaseSettings & logging setup
+    │   ├── container.py        # Composition root (pooled clients, adapters, checkpointer, services)
+    │   └── errors.py           # Domain exceptions (ThreadNotFoundError, InvalidTransitionError)
+    ├── domain/                 # Pure domain layer (zero framework/DB imports)
+    │   ├── enums.py            # WorkflowStatus & Decision StrEnums
+    │   ├── schemas.py          # Pydantic models (LineItem, ExtractedInvoice, PurchaseOrder, AuditResult)
+    │   ├── ports.py            # Narrow Protocol interfaces (Extractor, Auditor, PORepo, Search, Lock, JobQueue)
+    │   └── rules.py            # Pluggable deterministic & compliance validation rules engine
+    ├── workflow/               # LangGraph orchestration layer
+    │   ├── state.py            # Typed InvoiceState, sub-dicts & new_invoice_state()
+    │   ├── prompts.py          # Versioned system/human prompt templates (v2)
+    │   ├── nodes.py            # Graph nodes receiving narrow protocol/rule dependencies
+    │   └── graph.py            # GraphDeps & StateGraph builder/routers
     ├── adapters/               # Concrete Gemini, Postgres PO, Pinecone, Redis Lock, and Arq adapters
     ├── repositories/           # ThreadRepository protocol & PostgresThreadRepository (FOR UPDATE locking)
-    └── services/               # WorkflowService (lifecycle, guards, enqueue/execute, reconciliation)
+    ├── services/               # WorkflowService (lifecycle, guards, enqueue/execute, reconciliation)
+    ├── api/                    # FastAPI transport layer (app, deps, DTOs, route modules)
+    │   ├── app.py
+    │   ├── deps.py
+    │   ├── dto.py
+    │   └── routes/             # health.py, threads.py
+    └── worker/                 # Arq background worker entrypoint
+        └── main.py
 ```
 
 ---
@@ -320,32 +330,32 @@ uv sync
 uv run alembic upgrade head
 
 # Seed PostgreSQL purchase_orders (PO-8841, PO-9002 for VEND-101)
-uv run python seed_postgres.py
+uv run python -m scripts.seed_postgres
 
 # Seed Pinecone Local vendor-contracts index with sample VEND-101 clauses
-uv run python seed_pinecone.py
+uv run python -m scripts.seed_pinecone
 ```
 
 ---
 
 ## Running the Project
 
-### Option A: CLI demo (`main.py`)
+### Option A: CLI demo (`scripts/demo_cli.py`)
 Runs a sample invoice end-to-end, pauses at `interrupt()` if flagged, prompts for `approve` / `reject` in the terminal, and resumes from the Postgres checkpoint:
 
 ```bash
-uv run python main.py
+uv run python -m scripts.demo_cli
 ```
 
-### Option B: FastAPI server (`api.py`) + Arq background worker (`worker.py`)
+### Option B: FastAPI server (`src/api/app.py`) + Arq background worker (`src/worker/main.py`)
 Starts the API server (`202 Accepted` async job dispatch) and the Arq worker process (executes LangGraph pipelines off the HTTP request path):
 
 ```bash
 # Terminal 1: FastAPI API server
-uv run uvicorn api:app --reload
+uv run uvicorn src.api.app:app --reload
 
 # Terminal 2: Arq Redis background worker
-uv run arq worker.WorkerSettings
+uv run arq src.worker.main.WorkerSettings
 ```
 
 CORS is preconfigured for `http://localhost:5173` (overridable via `CORS_ORIGINS`).
@@ -394,7 +404,7 @@ Other available npm scripts in `invoice-agent-ui/`:
 
 - **`workflow_threads`** (managed by Alembic migrations `0001` & `0003`): thread metadata (`thread_id`, `title`, `status`, `created_at`, `updated_at`, `error_message`).
 - **`workflow_decisions`** (managed by Alembic migration `0002`): audit trail table for human review decisions (`id`, `thread_id`, `decision`, `reviewer`, `comment`, `decided_at`).
-- **`purchase_orders`** (created by `seed_postgres.py`): sample ERP purchase orders (`po_number`, `vendor_id`, `max_amount`, `status`).
+- **`purchase_orders`** (created by `scripts/seed_postgres.py`): sample ERP purchase orders (`po_number`, `vendor_id`, `max_amount`, `status`).
 - **LangGraph checkpoint tables** (created by `checkpointer.setup()`): `checkpoints`, `checkpoint_blobs`, `checkpoint_writes`, and `checkpoint_migrations`.
 
 ---
@@ -403,10 +413,10 @@ Other available npm scripts in `invoice-agent-ui/`:
 
 Langfuse (`langfuse>=5.3.0`) traces both LangGraph/Gemini calls and adapter-level spans:
 
-- **Worker Execution Tracing (`src/services/workflow.py` & `worker.py`)**:
+- **Worker Execution Tracing (`src/services/workflow.py` & `src/worker/main.py`)**:
   - `execute_run` and `execute_resume` attach a fresh `CallbackHandler()` (from `langfuse.langchain`) via `config["callbacks"]`.
   - `with propagate_attributes(session_id=thread_id, tags=[...])` groups initial runs (`["invoice-pipeline", "run"]`) and resumes (`["invoice-pipeline", "resume"]`) under the same `session_id`.
-  - `worker.py` flushes Langfuse after each job completes (`get_client().flush()`) and on worker shutdown; `api.py` flushes on FastAPI `lifespan` shutdown.
+  - `src/worker/main.py` flushes Langfuse after each job completes (`get_client().flush()`) and on worker shutdown; `src/api/app.py` flushes on FastAPI `lifespan` shutdown.
 - **Adapter-Level Instrumentation (`src/adapters/`)**:
   - `PineconeContractSearch.search` → `@observe(name="pinecone_contract_search", as_type="retriever")`
   - `PostgresPurchaseOrderRepository.get` → `@observe(name="postgres_po_lookup", as_type="span")`

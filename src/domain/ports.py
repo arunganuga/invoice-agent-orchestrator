@@ -1,8 +1,8 @@
 from typing import Protocol
 
-from src.domain import Decision
-from src.schemas import AuditResult, ExtractedInvoice, PurchaseOrder
-from src.state import ExtractedInvoiceDict
+from src.domain.enums import Decision
+from src.domain.schemas import AuditResult, ExtractedInvoice, PurchaseOrder
+from src.workflow.state import ExtractedInvoiceDict
 
 
 class InvoiceExtractor(Protocol):

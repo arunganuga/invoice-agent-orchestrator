@@ -6,9 +6,9 @@ load_dotenv()
 
 from langgraph.types import Command
 
-from src.config import configure_logging, load_settings
-from src.container import create_container
-from src.state import new_invoice_state
+from src.core.config import configure_logging, load_settings
+from src.core.container import create_container
+from src.workflow.state import new_invoice_state
 
 
 def main() -> None:

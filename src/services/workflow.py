@@ -7,15 +7,11 @@ from langfuse import propagate_attributes
 from langfuse.langchain import CallbackHandler
 from langgraph.types import Command
 
-from src.domain import (
-    Decision,
-    InvalidTransitionError,
-    ThreadNotFoundError,
-    WorkflowStatus,
-)
-from src.ports import JobQueue
+from src.core.errors import InvalidTransitionError, ThreadNotFoundError
+from src.domain.enums import Decision, WorkflowStatus
+from src.domain.ports import JobQueue
 from src.repositories.threads import ThreadRecord, ThreadRepository
-from src.state import new_invoice_state
+from src.workflow.state import new_invoice_state
 
 logger = logging.getLogger(__name__)
 

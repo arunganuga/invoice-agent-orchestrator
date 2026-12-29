@@ -1,7 +1,7 @@
 from typing import Required, TypedDict
 import uuid
 
-from src.domain import WorkflowStatus
+from src.domain.enums import WorkflowStatus
 
 
 class LineItemDict(TypedDict):

@@ -2,9 +2,9 @@ import json
 
 from langchain_google_genai import ChatGoogleGenerativeAI
 
-from src.prompts import AUDIT_SYSTEM_PROMPT, build_extraction_messages
-from src.schemas import AuditResult, ExtractedInvoice
-from src.state import ExtractedInvoiceDict
+from src.domain.schemas import AuditResult, ExtractedInvoice
+from src.workflow.prompts import AUDIT_SYSTEM_PROMPT, build_extraction_messages
+from src.workflow.state import ExtractedInvoiceDict
 
 
 class GeminiInvoiceExtractor:

@@ -18,11 +18,11 @@ from src.adapters import (
     RedisPaymentLock,
     resolve_pinecone_index_host,
 )
-from src.config import Settings, load_settings
-from src.graph import GraphDeps, build_graph
-from src.ports import JobQueue
+from src.core.config import Settings, load_settings
+from src.domain.ports import JobQueue
 from src.repositories import PostgresThreadRepository, ThreadRepository
 from src.services import WorkflowService
+from src.workflow.graph import GraphDeps, build_graph
 
 logger = logging.getLogger(__name__)
 

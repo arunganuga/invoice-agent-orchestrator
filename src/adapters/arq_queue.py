@@ -1,6 +1,6 @@
 from arq.connections import ArqRedis
 
-from src.domain import Decision
+from src.domain.enums import Decision
 
 RUN_INVOICE_JOB = "run_invoice_job"
 RESUME_INVOICE_JOB = "resume_invoice_job"

@@ -11,26 +11,13 @@ from fastapi.testclient import TestClient
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
 
-import api
-from src.config import Settings, load_settings
-from src.container import AppContainer
-from src.domain import (
-    Decision,
-    InvalidTransitionError,
-    ThreadNotFoundError,
-    WorkflowStatus,
-)
-from src.graph import (
-    GraphDeps,
-    build_graph,
-    route_after_extract,
-    route_after_human_review,
-    route_after_validation,
-)
-from src.nodes import pay_node, validate_node
-from src.prompts import EXTRACTION_RETRY_HINT, build_extraction_messages
-from src.repositories.threads import ThreadRecord
-from src.rules import (
+from src.api.app import app as api_app
+from src.api.deps import get_container
+from src.core.config import Settings, load_settings
+from src.core.container import AppContainer
+from src.core.errors import InvalidTransitionError, ThreadNotFoundError
+from src.domain.enums import Decision, WorkflowStatus
+from src.domain.rules import (
     ContractCompliant,
     DEFAULT_RULES,
     LineItemsSumToTotal,
@@ -43,9 +30,19 @@ from src.rules import (
     TotalWithinPoMaxAmount,
     ValidationContext,
 )
-from src.schemas import AuditResult, ExtractedInvoice, LineItem, PurchaseOrder
+from src.domain.schemas import AuditResult, ExtractedInvoice, LineItem, PurchaseOrder
+from src.repositories.threads import ThreadRecord
 from src.services import WorkflowService
-from src.state import ExtractedInvoiceDict, InvoiceState, new_invoice_state
+from src.workflow.graph import (
+    GraphDeps,
+    build_graph,
+    route_after_extract,
+    route_after_human_review,
+    route_after_validation,
+)
+from src.workflow.nodes import pay_node, validate_node
+from src.workflow.prompts import EXTRACTION_RETRY_HINT, build_extraction_messages
+from src.workflow.state import ExtractedInvoiceDict, InvoiceState, new_invoice_state
 
 
 class FakeExtractor:
@@ -516,14 +513,14 @@ class TestApiEndpoints(unittest.TestCase):
             thread_repo=self.thread_repo,
             workflow_service=self.service,
         )
-        api.app.dependency_overrides[api.get_container] = lambda: self.container
-        return TestClient(api.app, raise_server_exceptions=False)
+        api_app.dependency_overrides[get_container] = lambda: self.container
+        return TestClient(api_app, raise_server_exceptions=False)
 
     def setUp(self):
         self.client = self._build_client()
 
     def tearDown(self):
-        api.app.dependency_overrides.clear()
+        api_app.dependency_overrides.clear()
 
     def test_health(self):
         r = self.client.get("/health")

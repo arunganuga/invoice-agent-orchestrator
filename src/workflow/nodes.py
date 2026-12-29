@@ -3,16 +3,16 @@ import logging
 
 from langgraph.types import interrupt
 
-from src.domain import Decision, WorkflowStatus
-from src.ports import (
+from src.domain.enums import Decision, WorkflowStatus
+from src.domain.ports import (
     ContractAuditor,
     ContractSearch,
     InvoiceExtractor,
     PaymentLock,
     PurchaseOrderRepository,
 )
-from src.rules import DEFAULT_RULES, Rule, ValidationContext
-from src.state import InvoiceState
+from src.domain.rules import DEFAULT_RULES, Rule, ValidationContext
+from src.workflow.state import InvoiceState
 
 logger = logging.getLogger(__name__)
 
