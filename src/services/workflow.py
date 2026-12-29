@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 import logging
 import secrets
 from typing import Any
@@ -12,14 +13,15 @@ from src.domain import (
     ThreadNotFoundError,
     WorkflowStatus,
 )
-from src.repositories.threads import ThreadRepository
+from src.ports import JobQueue
+from src.repositories.threads import ThreadRecord, ThreadRepository
 from src.state import new_invoice_state
 
 logger = logging.getLogger(__name__)
 
 
 class WorkflowService:
-    """Application service owning thread lifecycle, transition guards, and snapshot reconciliation."""
+    """Application service owning thread lifecycle, job enqueueing, execution, and reconciliation."""
 
     def __init__(
         self,
@@ -27,14 +29,18 @@ class WorkflowService:
         thread_repo: ThreadRepository,
         graph_app: Any,
         checkpointer: Any,
+        job_queue: JobQueue | None = None,
         thread_id_bytes: int = 4,
         max_invoice_chars: int = 50_000,
+        stuck_running_timeout_seconds: int = 360,
     ) -> None:
         self._thread_repo = thread_repo
         self._graph_app = graph_app
         self._checkpointer = checkpointer
+        self._job_queue = job_queue
         self._thread_id_bytes = thread_id_bytes
         self._max_invoice_chars = max_invoice_chars
+        self._stuck_running_timeout_seconds = stuck_running_timeout_seconds
 
     def list_threads(self) -> list[dict]:
         return [
@@ -43,6 +49,7 @@ class WorkflowService:
                 "title": record.title,
                 "status": record.status,
                 "created_at": record.created_at.isoformat(),
+                "error": record.error_message,
             }
             for record in self._thread_repo.list_all()
         ]
@@ -61,11 +68,40 @@ class WorkflowService:
         if record is None:
             raise ThreadNotFoundError(thread_id)
 
-        result = self._read_checkpoint_snapshot(thread_id, fallback_status=record.status)
-        if (
-            record.status != WorkflowStatus.RUNNING.value
-            and result["status"] != record.status
-        ):
+        if record.status == WorkflowStatus.RUNNING.value:
+            if self._is_stuck_running(record):
+                timeout_msg = "Workflow timed out while running; please retry."
+                logger.warning(
+                    "Detected stuck RUNNING thread (thread_id=%s, updated_at=%s); marking FAILED",
+                    thread_id,
+                    record.updated_at,
+                )
+                self._thread_repo.update_status(
+                    thread_id,
+                    WorkflowStatus.FAILED.value,
+                    error_message=timeout_msg,
+                )
+                return self._build_snapshot(
+                    thread_id,
+                    fallback_status=WorkflowStatus.FAILED.value,
+                    override_status=WorkflowStatus.FAILED.value,
+                    error_message=timeout_msg,
+                )
+
+            return self._build_snapshot(
+                thread_id,
+                fallback_status=WorkflowStatus.RUNNING.value,
+                override_status=WorkflowStatus.RUNNING.value,
+                default_active_nodes=["extract"],
+                error_message=None,
+            )
+
+        result = self._build_snapshot(
+            thread_id,
+            fallback_status=record.status,
+            error_message=record.error_message,
+        )
+        if result["status"] != record.status and record.status != WorkflowStatus.FAILED.value:
             logger.info(
                 "Reconciling thread status from checkpoint (thread_id=%s, db=%s, checkpoint=%s)",
                 thread_id,
@@ -75,11 +111,12 @@ class WorkflowService:
             self._thread_repo.update_status(thread_id, result["status"])
         return result
 
-    def run_thread(self, thread_id: str, raw_invoice_text: str) -> dict:
+    async def enqueue_run(self, thread_id: str, raw_invoice_text: str) -> dict:
         if len(raw_invoice_text) > self._max_invoice_chars:
             raise ValueError(
                 f"raw_invoice_text exceeds max length of {self._max_invoice_chars} characters"
             )
+        queue = self._require_job_queue()
 
         self._thread_repo.lock_for_transition(
             thread_id,
@@ -87,6 +124,71 @@ class WorkflowService:
             next_status=WorkflowStatus.RUNNING.value,
         )
 
+        try:
+            job_id = await queue.enqueue_run(thread_id, raw_invoice_text)
+        except Exception as exc:
+            self._thread_repo.update_status(
+                thread_id,
+                WorkflowStatus.FAILED.value,
+                error_message=f"Failed to enqueue job: {exc}",
+            )
+            raise
+
+        logger.info("Enqueued invoice run job (thread_id=%s, job_id=%s)", thread_id, job_id)
+        snapshot = self._build_snapshot(
+            thread_id,
+            fallback_status=WorkflowStatus.RUNNING.value,
+            override_status=WorkflowStatus.RUNNING.value,
+            default_active_nodes=["extract"],
+            error_message=None,
+        )
+        snapshot["job_id"] = job_id
+        return snapshot
+
+    async def enqueue_resume(self, thread_id: str, decision: Decision) -> dict:
+        queue = self._require_job_queue()
+
+        self._thread_repo.lock_for_transition(
+            thread_id,
+            allowed_statuses=(WorkflowStatus.AWAITING_REVIEW.value,),
+            next_status=WorkflowStatus.RUNNING.value,
+        )
+
+        current = self._build_snapshot(
+            thread_id, fallback_status=WorkflowStatus.FAILED.value
+        )
+        if current["interrupt"] is None:
+            self._thread_repo.update_status(thread_id, current["status"])
+            raise InvalidTransitionError(f"Thread '{thread_id}' is not awaiting human review")
+
+        try:
+            job_id = await queue.enqueue_resume(thread_id, decision)
+        except Exception as exc:
+            self._thread_repo.update_status(
+                thread_id,
+                WorkflowStatus.AWAITING_REVIEW.value,
+                error_message=f"Failed to enqueue resume job: {exc}",
+            )
+            raise
+
+        logger.info(
+            "Enqueued invoice resume job (thread_id=%s, decision=%s, job_id=%s)",
+            thread_id,
+            decision.value,
+            job_id,
+        )
+        snapshot = self._build_snapshot(
+            thread_id,
+            fallback_status=WorkflowStatus.RUNNING.value,
+            override_status=WorkflowStatus.RUNNING.value,
+            default_active_nodes=["escalate"],
+            error_message=None,
+        )
+        snapshot["job_id"] = job_id
+        return snapshot
+
+    def execute_run(self, thread_id: str, raw_invoice_text: str) -> dict:
+        """Runs the workflow graph synchronously (called by the Arq worker)."""
         config = self._graph_config(thread_id)
         initial_state = new_invoice_state(
             thread_id=thread_id,
@@ -95,36 +197,30 @@ class WorkflowService:
         try:
             with propagate_attributes(session_id=thread_id, tags=["invoice-pipeline", "run"]):
                 self._graph_app.invoke(initial_state, config=config)
-        except Exception:
-            self._thread_repo.update_status(thread_id, WorkflowStatus.FAILED.value)
+        except Exception as exc:
+            logger.exception("Workflow execution failed in worker (thread_id=%s)", thread_id)
+            self._thread_repo.update_status(
+                thread_id,
+                WorkflowStatus.FAILED.value,
+                error_message=str(exc),
+            )
             raise
 
-        result = self._read_checkpoint_snapshot(
+        result = self._build_snapshot(
             thread_id, fallback_status=WorkflowStatus.FAILED.value
         )
-        self._thread_repo.update_status(thread_id, result["status"])
+        self._thread_repo.update_status(thread_id, result["status"], error_message=None)
         return result
 
-    def resume_thread(self, thread_id: str, decision: Decision) -> dict:
-        self._thread_repo.lock_for_transition(
-            thread_id,
-            allowed_statuses=(WorkflowStatus.AWAITING_REVIEW.value,),
-            next_status=WorkflowStatus.RUNNING.value,
-        )
-
-        current = self._read_checkpoint_snapshot(
-            thread_id, fallback_status=WorkflowStatus.FAILED.value
-        )
-        if current["interrupt"] is None:
-            self._thread_repo.update_status(thread_id, current["status"])
-            raise InvalidTransitionError(f"Thread '{thread_id}' is not awaiting human review")
-
+    def execute_resume(self, thread_id: str, decision: Decision) -> dict:
+        """Resumes an interrupted workflow synchronously (called by the Arq worker)."""
         config = self._graph_config(thread_id)
         try:
             with propagate_attributes(session_id=thread_id, tags=["invoice-pipeline", "resume"]):
                 self._graph_app.invoke(Command(resume=decision.value), config=config)
-        except Exception:
-            after_err = self._read_checkpoint_snapshot(
+        except Exception as exc:
+            logger.exception("Workflow resume failed in worker (thread_id=%s)", thread_id)
+            after_err = self._build_snapshot(
                 thread_id, fallback_status=WorkflowStatus.FAILED.value
             )
             fallback = (
@@ -132,13 +228,17 @@ class WorkflowService:
                 if after_err["interrupt"] is not None
                 else WorkflowStatus.FAILED.value
             )
-            self._thread_repo.update_status(thread_id, fallback)
+            self._thread_repo.update_status(
+                thread_id,
+                fallback,
+                error_message=str(exc),
+            )
             raise
 
-        result = self._read_checkpoint_snapshot(
+        result = self._build_snapshot(
             thread_id, fallback_status=WorkflowStatus.FAILED.value
         )
-        self._thread_repo.update_status(thread_id, result["status"])
+        self._thread_repo.update_status(thread_id, result["status"], error_message=None)
         return result
 
     def delete_thread(self, thread_id: str) -> dict:
@@ -150,20 +250,51 @@ class WorkflowService:
         self._thread_repo.delete(thread_id)
         return {"message": "Thread deleted", "thread_id": thread_id, "deleted": thread_id}
 
+    def _require_job_queue(self) -> JobQueue:
+        if self._job_queue is None:
+            raise RuntimeError("JobQueue is not configured on WorkflowService")
+        return self._job_queue
+
+    def _is_stuck_running(self, record: ThreadRecord) -> bool:
+        if record.updated_at is None:
+            return False
+        updated = record.updated_at
+        if updated.tzinfo is None:
+            now = datetime.now()
+        else:
+            now = datetime.now(timezone.utc)
+        return (now - updated) > timedelta(seconds=self._stuck_running_timeout_seconds)
+
     def _graph_config(self, thread_id: str) -> dict:
         return {
             "configurable": {"thread_id": thread_id},
             "callbacks": [CallbackHandler()],
         }
 
-    def _read_checkpoint_snapshot(self, thread_id: str, *, fallback_status: str) -> dict:
+    def _build_snapshot(
+        self,
+        thread_id: str,
+        *,
+        fallback_status: str,
+        override_status: str | None = None,
+        default_active_nodes: list[str] | None = None,
+        error_message: str | None = None,
+    ) -> dict:
         snapshot = self._graph_app.get_state({"configurable": {"thread_id": thread_id}})
         interrupt_data = None
         if snapshot.next and snapshot.tasks and snapshot.tasks[0].interrupts:
             interrupt_data = snapshot.tasks[0].interrupts[0].value
 
         values = snapshot.values or {}
-        if interrupt_data is not None:
+        active_nodes = list(snapshot.next) if snapshot.next else []
+
+        if override_status is not None:
+            status = override_status
+            if status == WorkflowStatus.RUNNING.value and not active_nodes and default_active_nodes:
+                active_nodes = list(default_active_nodes)
+            if status == WorkflowStatus.RUNNING.value:
+                interrupt_data = None
+        elif interrupt_data is not None:
             status = WorkflowStatus.AWAITING_REVIEW.value
         elif values.get("status"):
             status = str(values["status"])
@@ -173,6 +304,8 @@ class WorkflowService:
         return {
             "thread_id": thread_id,
             "status": status,
+            "active_nodes": active_nodes,
             "state": values,
             "interrupt": interrupt_data,
+            "error": error_message,
         }

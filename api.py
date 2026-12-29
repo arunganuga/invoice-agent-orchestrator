@@ -1,15 +1,18 @@
 from contextlib import asynccontextmanager
 import logging
 
+from arq import create_pool
+from arq.connections import RedisSettings
 from dotenv import load_dotenv
 
 load_dotenv()
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from langfuse import get_client
 from pydantic import BaseModel, Field, field_validator
 
+from src.adapters import ArqJobQueue
 from src.config import configure_logging, load_settings
 from src.container import AppContainer, create_container
 from src.domain import Decision, InvalidTransitionError, ThreadNotFoundError
@@ -23,14 +26,18 @@ settings = load_settings()
 async def lifespan(app: FastAPI):
     configure_logging(settings.log_level)
 
-    with create_container(settings) as container:
-        app.state.container = container
-        logger.info("Invoice Agent Orchestrator API started.")
-        try:
-            yield
-        finally:
-            logger.info("Shutting down API and flushing Langfuse...")
-            get_client().flush()
+    arq_pool = await create_pool(RedisSettings.from_dsn(settings.redis_url))
+    try:
+        with create_container(settings, job_queue=ArqJobQueue(arq_pool)) as container:
+            app.state.container = container
+            logger.info("Invoice Agent Orchestrator API started.")
+            try:
+                yield
+            finally:
+                logger.info("Shutting down API and flushing Langfuse...")
+                get_client().flush()
+    finally:
+        await arq_pool.aclose()
 
 
 app = FastAPI(title="Invoice Agent Orchestrator", lifespan=lifespan)
@@ -136,14 +143,14 @@ def get_thread(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
-@app.post("/threads/{thread_id}/run")
-def run_thread(
+@app.post("/threads/{thread_id}/run", status_code=status.HTTP_202_ACCEPTED)
+async def run_thread(
     thread_id: str,
     req: RunInvoiceReq,
     service: WorkflowService = Depends(get_workflow_service),
 ):
     try:
-        return service.run_thread(thread_id, req.raw_invoice_text)
+        return await service.enqueue_run(thread_id, req.raw_invoice_text)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except ThreadNotFoundError as exc:
@@ -151,22 +158,22 @@ def run_thread(
     except InvalidTransitionError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
-        logger.exception("Workflow execution failed for thread_id=%s", thread_id)
-        raise HTTPException(status_code=500, detail="Workflow execution failed") from exc
+        logger.exception("Failed to enqueue workflow run for thread_id=%s", thread_id)
+        raise HTTPException(status_code=500, detail="Failed to enqueue workflow run") from exc
 
 
-@app.post("/threads/{thread_id}/resume")
-def resume_thread(
+@app.post("/threads/{thread_id}/resume", status_code=status.HTTP_202_ACCEPTED)
+async def resume_thread(
     thread_id: str,
     req: ResumeReq,
     service: WorkflowService = Depends(get_workflow_service),
 ):
     try:
-        return service.resume_thread(thread_id, req.decision)
+        return await service.enqueue_resume(thread_id, req.decision)
     except ThreadNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except InvalidTransitionError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
-        logger.exception("Workflow resume failed for thread_id=%s", thread_id)
-        raise HTTPException(status_code=500, detail="Workflow resume failed") from exc
+        logger.exception("Failed to enqueue workflow resume for thread_id=%s", thread_id)
+        raise HTTPException(status_code=500, detail="Failed to enqueue workflow resume") from exc

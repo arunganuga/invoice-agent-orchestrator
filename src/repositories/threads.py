@@ -15,16 +15,28 @@ class ThreadRecord:
     status: str
     created_at: datetime
     updated_at: datetime | None = None
+    error_message: str | None = None
 
 
 class ThreadRepository(Protocol):
-    def create(self, thread_id: str, title: str, status: WorkflowStatus = WorkflowStatus.NEW) -> ThreadRecord: ...
+    def create(
+        self,
+        thread_id: str,
+        title: str,
+        status: WorkflowStatus = WorkflowStatus.NEW,
+    ) -> ThreadRecord: ...
 
     def get(self, thread_id: str) -> ThreadRecord | None: ...
 
     def list_all(self) -> list[ThreadRecord]: ...
 
-    def update_status(self, thread_id: str, status: str) -> None: ...
+    def update_status(
+        self,
+        thread_id: str,
+        status: str,
+        *,
+        error_message: str | None = None,
+    ) -> None: ...
 
     def delete(self, thread_id: str) -> bool: ...
 
@@ -53,7 +65,7 @@ class PostgresThreadRepository:
                     """
                     INSERT INTO workflow_threads (thread_id, title, status)
                     VALUES (%s, %s, %s)
-                    RETURNING thread_id, title, status, created_at, updated_at
+                    RETURNING thread_id, title, status, created_at, updated_at, error_message
                     """,
                     (thread_id, title, status.value),
                 )
@@ -65,7 +77,7 @@ class PostgresThreadRepository:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT thread_id, title, status, created_at, updated_at
+                    SELECT thread_id, title, status, created_at, updated_at, error_message
                     FROM workflow_threads
                     WHERE thread_id = %s
                     """,
@@ -79,7 +91,7 @@ class PostgresThreadRepository:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT thread_id, title, status, created_at, updated_at
+                    SELECT thread_id, title, status, created_at, updated_at, error_message
                     FROM workflow_threads
                     ORDER BY created_at DESC
                     """
@@ -87,16 +99,22 @@ class PostgresThreadRepository:
                 rows = cur.fetchall()
         return [self._to_record(row) for row in rows]
 
-    def update_status(self, thread_id: str, status: str) -> None:
+    def update_status(
+        self,
+        thread_id: str,
+        status: str,
+        *,
+        error_message: str | None = None,
+    ) -> None:
         with self._db_pool.connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
                     UPDATE workflow_threads
-                    SET status = %s, updated_at = NOW()
+                    SET status = %s, error_message = %s, updated_at = NOW()
                     WHERE thread_id = %s
                     """,
-                    (str(status), thread_id),
+                    (str(status), error_message, thread_id),
                 )
 
     def delete(self, thread_id: str) -> bool:
@@ -122,7 +140,7 @@ class PostgresThreadRepository:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
-                        SELECT thread_id, title, status, created_at, updated_at
+                        SELECT thread_id, title, status, created_at, updated_at, error_message
                         FROM workflow_threads
                         WHERE thread_id = %s
                         FOR UPDATE
@@ -143,9 +161,9 @@ class PostgresThreadRepository:
                     cur.execute(
                         """
                         UPDATE workflow_threads
-                        SET status = %s, updated_at = NOW()
+                        SET status = %s, error_message = NULL, updated_at = NOW()
                         WHERE thread_id = %s
-                        RETURNING thread_id, title, status, created_at, updated_at
+                        RETURNING thread_id, title, status, created_at, updated_at, error_message
                         """,
                         (str(next_status), thread_id),
                     )
@@ -160,4 +178,5 @@ class PostgresThreadRepository:
             status=row["status"],
             created_at=row["created_at"],
             updated_at=row.get("updated_at"),
+            error_message=row.get("error_message"),
         )

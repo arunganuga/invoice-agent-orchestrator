@@ -1,5 +1,6 @@
 from typing import Protocol
 
+from src.domain import Decision
 from src.schemas import AuditResult, ExtractedInvoice, PurchaseOrder
 from src.state import ExtractedInvoiceDict
 
@@ -26,3 +27,9 @@ class ContractSearch(Protocol):
 
 class PaymentLock(Protocol):
     def acquire(self, idempotency_key: str) -> bool: ...
+
+
+class JobQueue(Protocol):
+    async def enqueue_run(self, thread_id: str, raw_invoice_text: str) -> str: ...
+
+    async def enqueue_resume(self, thread_id: str, decision: Decision) -> str: ...

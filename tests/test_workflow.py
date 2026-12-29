@@ -1,5 +1,5 @@
 from collections.abc import Collection
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import os
 import unittest
 from unittest.mock import MagicMock, patch
@@ -100,6 +100,21 @@ class FakePaymentLock:
         return True
 
 
+class FakeJobQueue:
+    def __init__(self) -> None:
+        self.enqueued: list[tuple[str, str, str]] = []
+
+    async def enqueue_run(self, thread_id: str, raw_invoice_text: str) -> str:
+        job_id = f"job-run-{len(self.enqueued) + 1}"
+        self.enqueued.append(("run", thread_id, raw_invoice_text))
+        return job_id
+
+    async def enqueue_resume(self, thread_id: str, decision: Decision) -> str:
+        job_id = f"job-resume-{len(self.enqueued) + 1}"
+        self.enqueued.append(("resume", thread_id, decision.value))
+        return job_id
+
+
 class FakeThreadRepository:
     def __init__(self) -> None:
         self._threads: dict[str, ThreadRecord] = {}
@@ -118,6 +133,7 @@ class FakeThreadRepository:
             status=status.value,
             created_at=now,
             updated_at=now,
+            error_message=None,
         )
         self._threads[thread_id] = rec
         return rec
@@ -128,7 +144,13 @@ class FakeThreadRepository:
     def list_all(self) -> list[ThreadRecord]:
         return sorted(self._threads.values(), key=lambda r: r.created_at, reverse=True)
 
-    def update_status(self, thread_id: str, status: str) -> None:
+    def update_status(
+        self,
+        thread_id: str,
+        status: str,
+        *,
+        error_message: str | None = None,
+    ) -> None:
         rec = self._threads[thread_id]
         self._threads[thread_id] = ThreadRecord(
             thread_id=rec.thread_id,
@@ -136,6 +158,7 @@ class FakeThreadRepository:
             status=str(status),
             created_at=rec.created_at,
             updated_at=datetime.now(timezone.utc),
+            error_message=error_message,
         )
 
     def delete(self, thread_id: str) -> bool:
@@ -156,7 +179,7 @@ class FakeThreadRepository:
             raise InvalidTransitionError(
                 f"Cannot transition thread '{thread_id}' from '{rec.status}' to '{next_status}'"
             )
-        self.update_status(thread_id, next_status)
+        self.update_status(thread_id, next_status, error_message=None)
         return self._threads[thread_id]
 
 
@@ -456,18 +479,21 @@ class TestNodesAndGraph(unittest.TestCase):
 
 
 class TestApiEndpoints(unittest.TestCase):
-    def setUp(self):
+    def _build_client(self, *, audit: AuditResult | None = None):
         self.settings = Settings(database_url="postgresql://user:pass@localhost:5432/test")
-        deps, _ = make_fake_graph_deps()
+        deps, _ = make_fake_graph_deps(audit=audit)
         self.checkpointer = MemorySaver()
         self.graph_app = build_graph(deps, checkpointer=self.checkpointer)
         self.thread_repo = FakeThreadRepository()
+        self.job_queue = FakeJobQueue()
         self.service = WorkflowService(
             thread_repo=self.thread_repo,
             graph_app=self.graph_app,
             checkpointer=self.checkpointer,
+            job_queue=self.job_queue,
             thread_id_bytes=self.settings.thread_id_bytes,
             max_invoice_chars=self.settings.max_invoice_chars,
+            stuck_running_timeout_seconds=60,
         )
 
         cursor = MagicMock()
@@ -491,7 +517,10 @@ class TestApiEndpoints(unittest.TestCase):
             workflow_service=self.service,
         )
         api.app.dependency_overrides[api.get_container] = lambda: self.container
-        self.client = TestClient(api.app, raise_server_exceptions=False)
+        return TestClient(api.app, raise_server_exceptions=False)
+
+    def setUp(self):
+        self.client = self._build_client()
 
     def tearDown(self):
         api.app.dependency_overrides.clear()
@@ -520,16 +549,77 @@ class TestApiEndpoints(unittest.TestCase):
         r = self.client.post(f"/threads/{created['thread_id']}/run", json={"raw_invoice_text": "x" * 11})
         self.assertEqual(r.status_code, 422)
 
-    def test_duplicate_run_returns_409(self):
+    def test_run_returns_202_enqueues_job_and_duplicate_returns_409(self):
         created = self.client.post("/threads", json={"title": "Auto Pay"}).json()
         tid = created["thread_id"]
 
         first = self.client.post(f"/threads/{tid}/run", json={"raw_invoice_text": "valid invoice"})
-        self.assertEqual(first.status_code, 200)
-        self.assertEqual(first.json()["status"], WorkflowStatus.PAID)
+        self.assertEqual(first.status_code, 202)
+        body = first.json()
+        self.assertEqual(body["status"], WorkflowStatus.RUNNING)
+        self.assertEqual(body["active_nodes"], ["extract"])
+        self.assertEqual(self.job_queue.enqueued, [("run", tid, "valid invoice")])
 
-        second = self.client.post(f"/threads/{tid}/run", json={"raw_invoice_text": "valid invoice"})
-        self.assertEqual(second.status_code, 409)
+        # Duplicate while RUNNING -> 409
+        while_running = self.client.post(f"/threads/{tid}/run", json={"raw_invoice_text": "valid invoice"})
+        self.assertEqual(while_running.status_code, 409)
+
+        # Simulate worker execution completing to PAID
+        self.service.execute_run(tid, "valid invoice")
+        snap = self.client.get(f"/threads/{tid}")
+        self.assertEqual(snap.status_code, 200)
+        self.assertEqual(snap.json()["status"], WorkflowStatus.PAID)
+
+        # Duplicate after PAID -> 409
+        after_paid = self.client.post(f"/threads/{tid}/run", json={"raw_invoice_text": "valid invoice"})
+        self.assertEqual(after_paid.status_code, 409)
+
+    def test_async_escalate_and_resume_flow(self):
+        client = self._build_client(
+            audit=AuditResult(contract_compliant=False, discrepancies=["Rush cap exceeded"])
+        )
+        tid = client.post("/threads", json={"title": "HITL"}).json()["thread_id"]
+
+        enqueued = client.post(f"/threads/{tid}/run", json={"raw_invoice_text": "rush invoice"})
+        self.assertEqual(enqueued.status_code, 202)
+
+        # Worker pauses at interrupt -> AWAITING_REVIEW
+        self.service.execute_run(tid, "rush invoice")
+        waiting = client.get(f"/threads/{tid}").json()
+        self.assertEqual(waiting["status"], WorkflowStatus.AWAITING_REVIEW)
+        self.assertEqual(waiting["interrupt"]["discrepancies"], ["Rush cap exceeded"])
+
+        # Enqueue resume -> 202
+        resumed_resp = client.post(f"/threads/{tid}/resume", json={"decision": "approve"})
+        self.assertEqual(resumed_resp.status_code, 202)
+        self.assertEqual(resumed_resp.json()["status"], WorkflowStatus.RUNNING)
+        self.assertEqual(self.job_queue.enqueued[-1], ("resume", tid, "approve"))
+
+        # Worker finishes resume -> PAID
+        self.service.execute_resume(tid, Decision.APPROVE)
+        done = client.get(f"/threads/{tid}").json()
+        self.assertEqual(done["status"], WorkflowStatus.PAID)
+
+    def test_stuck_running_thread_is_marked_failed_on_poll(self):
+        tid = self.client.post("/threads", json={"title": "Stuck"}).json()["thread_id"]
+        self.client.post(f"/threads/{tid}/run", json={"raw_invoice_text": "valid invoice"})
+        stale = self.thread_repo.get(tid)
+        self.thread_repo._threads[tid] = ThreadRecord(
+            thread_id=stale.thread_id,
+            title=stale.title,
+            status=WorkflowStatus.RUNNING.value,
+            created_at=stale.created_at,
+            updated_at=datetime.now(timezone.utc) - timedelta(seconds=120),
+        )
+
+        snap = self.client.get(f"/threads/{tid}")
+        self.assertEqual(snap.status_code, 200)
+        self.assertEqual(snap.json()["status"], WorkflowStatus.FAILED)
+        self.assertIn("timed out", snap.json()["error"])
+
+        # Retry after FAILED is allowed -> 202
+        retry = self.client.post(f"/threads/{tid}/run", json={"raw_invoice_text": "retry invoice"})
+        self.assertEqual(retry.status_code, 202)
 
     def test_resume_on_non_waiting_thread_returns_409(self):
         created = self.client.post("/threads", json={"title": "Fresh"}).json()
@@ -557,6 +647,7 @@ class TestApiEndpoints(unittest.TestCase):
         created = self.client.post("/threads", json={"title": "Reconcile"}).json()
         tid = created["thread_id"]
         self.client.post(f"/threads/{tid}/run", json={"raw_invoice_text": "valid invoice"})
+        self.service.execute_run(tid, "valid invoice")
         # Simulate stale DB status after crash between checkpoint write and DB update
         self.thread_repo.update_status(tid, WorkflowStatus.NEW.value)
 

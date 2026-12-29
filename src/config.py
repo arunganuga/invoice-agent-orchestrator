@@ -36,6 +36,10 @@ class Settings(BaseSettings):
     max_invoice_chars: int = Field(default=50_000, ge=1)
     thread_id_bytes: int = Field(default=4, ge=4, le=16)
 
+    worker_job_timeout_seconds: int = Field(default=300, ge=10)
+    worker_max_tries: int = Field(default=2, ge=1)
+    stuck_running_timeout_seconds: int = Field(default=360, ge=30)
+
     cors_origins: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: ["http://localhost:5173"]
     )

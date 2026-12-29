@@ -20,6 +20,7 @@ from src.adapters import (
 )
 from src.config import Settings, load_settings
 from src.graph import GraphDeps, build_graph
+from src.ports import JobQueue
 from src.repositories import PostgresThreadRepository, ThreadRepository
 from src.services import WorkflowService
 
@@ -39,7 +40,11 @@ class AppContainer:
 
 
 @contextmanager
-def create_container(settings: Settings | None = None) -> Iterator[AppContainer]:
+def create_container(
+    settings: Settings | None = None,
+    *,
+    job_queue: JobQueue | None = None,
+) -> Iterator[AppContainer]:
     """Composition root: builds pooled clients, checkpointer, adapters, and services."""
     cfg = settings or load_settings()
 
@@ -98,8 +103,10 @@ def create_container(settings: Settings | None = None) -> Iterator[AppContainer]
                 thread_repo=thread_repo,
                 graph_app=graph_app,
                 checkpointer=checkpointer,
+                job_queue=job_queue,
                 thread_id_bytes=cfg.thread_id_bytes,
                 max_invoice_chars=cfg.max_invoice_chars,
+                stuck_running_timeout_seconds=cfg.stuck_running_timeout_seconds,
             )
 
             yield AppContainer(
