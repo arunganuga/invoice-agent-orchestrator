@@ -1,6 +1,7 @@
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from src.api.deps import get_container
 from src.core.container import AppContainer
@@ -35,3 +36,8 @@ def ready(container: AppContainer = Depends(get_container)):
         raise HTTPException(status_code=503, detail={"status": "degraded", "checks": checks})
 
     return {"status": "ready", "checks": checks}
+
+
+@router.get("/metrics")
+def metrics() -> Response:
+    return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)

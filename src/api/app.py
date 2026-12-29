@@ -12,6 +12,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from langfuse import get_client
 
 from src.adapters import ArqJobQueue
+from src.api.exceptions import register_exception_handlers
+from src.api.middleware import RequestIdMiddleware
 from src.api.routes import health_router, threads_router
 from src.core.config import configure_logging, load_settings
 from src.core.container import create_container
@@ -40,6 +42,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Invoice Agent Orchestrator", lifespan=lifespan)
 
+app.add_middleware(RequestIdMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
@@ -48,5 +51,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+register_exception_handlers(app)
 app.include_router(health_router)
 app.include_router(threads_router)

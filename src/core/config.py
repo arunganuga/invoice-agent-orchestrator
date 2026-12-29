@@ -5,6 +5,8 @@ from typing import Annotated
 from pydantic import Field, ValidationError, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from src.core.observability import RequestIdLogFilter
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -73,7 +75,12 @@ def load_settings() -> Settings:
 
 
 def configure_logging(level: str = "INFO") -> None:
+    log_level = getattr(logging, level.upper(), logging.INFO)
     logging.basicConfig(
-        level=getattr(logging, level.upper(), logging.INFO),
-        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+        level=log_level,
+        format="%(asctime)s %(levelname)s [req=%(request_id)s] [%(name)s] %(message)s",
+        force=True,
     )
+    req_filter = RequestIdLogFilter()
+    for handler in logging.getLogger().handlers:
+        handler.addFilter(req_filter)

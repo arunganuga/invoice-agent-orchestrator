@@ -30,6 +30,18 @@ class PaymentLock(Protocol):
 
 
 class JobQueue(Protocol):
-    async def enqueue_run(self, thread_id: str, raw_invoice_text: str) -> str: ...
+    async def enqueue_run(
+        self,
+        thread_id: str,
+        raw_invoice_text: str,
+        *,
+        request_id: str | None = None,
+    ) -> str: ...
 
-    async def enqueue_resume(self, thread_id: str, decision: Decision) -> str: ...
+    async def enqueue_resume(
+        self,
+        thread_id: str,
+        decision: Decision,
+        *,
+        request_id: str | None = None,
+    ) -> str: ...

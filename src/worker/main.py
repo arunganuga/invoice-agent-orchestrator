@@ -10,6 +10,7 @@ load_dotenv()
 
 from src.core.config import configure_logging, load_settings
 from src.core.container import create_container
+from src.core.observability import reset_request_id, set_request_id
 from src.domain.enums import Decision
 
 logger = logging.getLogger(__name__)
@@ -35,16 +36,31 @@ async def shutdown(ctx: dict) -> None:
             stack.close()
 
 
-async def run_invoice_job(ctx: dict, thread_id: str, raw_invoice_text: str) -> dict:
+async def run_invoice_job(
+    ctx: dict,
+    thread_id: str,
+    raw_invoice_text: str,
+    request_id: str | None = None,
+) -> dict:
+    token = set_request_id(request_id or "-")
     service = ctx["container"].workflow_service
     logger.info("Worker executing run_invoice_job (thread_id=%s)", thread_id)
     try:
         return await asyncio.to_thread(service.execute_run, thread_id, raw_invoice_text)
     finally:
-        await asyncio.to_thread(get_client().flush)
+        try:
+            await asyncio.to_thread(get_client().flush)
+        finally:
+            reset_request_id(token)
 
 
-async def resume_invoice_job(ctx: dict, thread_id: str, decision: str) -> dict:
+async def resume_invoice_job(
+    ctx: dict,
+    thread_id: str,
+    decision: str,
+    request_id: str | None = None,
+) -> dict:
+    token = set_request_id(request_id or "-")
     service = ctx["container"].workflow_service
     logger.info(
         "Worker executing resume_invoice_job (thread_id=%s, decision=%s)",
@@ -54,7 +70,10 @@ async def resume_invoice_job(ctx: dict, thread_id: str, decision: str) -> dict:
     try:
         return await asyncio.to_thread(service.execute_resume, thread_id, Decision(decision))
     finally:
-        await asyncio.to_thread(get_client().flush)
+        try:
+            await asyncio.to_thread(get_client().flush)
+        finally:
+            reset_request_id(token)
 
 
 class WorkerSettings:

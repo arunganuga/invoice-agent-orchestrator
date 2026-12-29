@@ -1,5 +1,6 @@
 from collections.abc import Collection
 from datetime import datetime, timedelta, timezone
+import logging
 import os
 import unittest
 from unittest.mock import MagicMock, patch
@@ -15,7 +16,13 @@ from src.api.app import app as api_app
 from src.api.deps import get_container
 from src.core.config import Settings, load_settings
 from src.core.container import AppContainer
-from src.core.errors import InvalidTransitionError, ThreadNotFoundError
+from src.core.errors import (
+    ExtractionFailedError,
+    InvalidTransitionError,
+    ThreadNotFoundError,
+    UpstreamUnavailableError,
+)
+from src.core.observability import RequestIdLogFilter, reset_request_id, set_request_id
 from src.domain.enums import Decision, WorkflowStatus
 from src.domain.rules import (
     ContractCompliant,
@@ -99,17 +106,34 @@ class FakePaymentLock:
 
 
 class FakeJobQueue:
-    def __init__(self) -> None:
-        self.enqueued: list[tuple[str, str, str]] = []
+    def __init__(self, *, fail_with: Exception | None = None) -> None:
+        self.enqueued: list[tuple[str, str, str, str | None]] = []
+        self.fail_with = fail_with
 
-    async def enqueue_run(self, thread_id: str, raw_invoice_text: str) -> str:
+    async def enqueue_run(
+        self,
+        thread_id: str,
+        raw_invoice_text: str,
+        *,
+        request_id: str | None = None,
+    ) -> str:
+        if self.fail_with is not None:
+            raise self.fail_with
         job_id = f"job-run-{len(self.enqueued) + 1}"
-        self.enqueued.append(("run", thread_id, raw_invoice_text))
+        self.enqueued.append(("run", thread_id, raw_invoice_text, request_id))
         return job_id
 
-    async def enqueue_resume(self, thread_id: str, decision: Decision) -> str:
+    async def enqueue_resume(
+        self,
+        thread_id: str,
+        decision: Decision,
+        *,
+        request_id: str | None = None,
+    ) -> str:
+        if self.fail_with is not None:
+            raise self.fail_with
         job_id = f"job-resume-{len(self.enqueued) + 1}"
-        self.enqueued.append(("resume", thread_id, decision.value))
+        self.enqueued.append(("resume", thread_id, decision.value, request_id))
         return job_id
 
 
@@ -581,12 +605,17 @@ class TestApiEndpoints(unittest.TestCase):
         created = self.client.post("/threads", json={"title": "Auto Pay"}).json()
         tid = created["thread_id"]
 
-        first = self.client.post(f"/threads/{tid}/run", json={"raw_invoice_text": "valid invoice"})
+        first = self.client.post(
+            f"/threads/{tid}/run",
+            json={"raw_invoice_text": "valid invoice"},
+            headers={"X-Request-ID": "req-abc-123"},
+        )
         self.assertEqual(first.status_code, 202)
+        self.assertEqual(first.headers["x-request-id"], "req-abc-123")
         body = first.json()
         self.assertEqual(body["status"], WorkflowStatus.RUNNING)
         self.assertEqual(body["active_nodes"], ["extract"])
-        self.assertEqual(self.job_queue.enqueued, [("run", tid, "valid invoice")])
+        self.assertEqual(self.job_queue.enqueued, [("run", tid, "valid invoice", "req-abc-123")])
 
         # Duplicate while RUNNING -> 409
         while_running = self.client.post(f"/threads/{tid}/run", json={"raw_invoice_text": "valid invoice"})
@@ -628,7 +657,7 @@ class TestApiEndpoints(unittest.TestCase):
         )
         self.assertEqual(resumed_resp.status_code, 202)
         self.assertEqual(resumed_resp.json()["status"], WorkflowStatus.RUNNING)
-        self.assertEqual(self.job_queue.enqueued[-1], ("resume", tid, "approve"))
+        self.assertEqual(self.job_queue.enqueued[-1][:3], ("resume", tid, "approve"))
 
         # Worker finishes resume -> PAID & decision audit trail visible
         self.service.execute_resume(tid, Decision.APPROVE)
@@ -654,6 +683,44 @@ class TestApiEndpoints(unittest.TestCase):
 
         raw_snap = self.client.get(f"/threads/{tid}?include_raw=true").json()
         self.assertEqual(raw_snap["state"]["raw_invoice_text"], "SECRET INVOICE TEXT")
+
+    def test_error_handlers_return_structured_payload_and_request_id(self):
+        r404 = self.client.get("/threads/missing", headers={"X-Request-ID": "corr-404"})
+        self.assertEqual(r404.status_code, 404)
+        self.assertEqual(r404.headers["x-request-id"], "corr-404")
+        self.assertEqual(r404.json()["error_code"], "THREAD_NOT_FOUND")
+        self.assertEqual(r404.json()["request_id"], "corr-404")
+
+        # 503 when job queue reports upstream unavailable
+        tid = self.client.post("/threads", json={"title": "Queue Down"}).json()["thread_id"]
+        self.job_queue.fail_with = UpstreamUnavailableError("arq_redis", "connection refused")
+        r503 = self.client.post(f"/threads/{tid}/run", json={"raw_invoice_text": "invoice"})
+        self.assertEqual(r503.status_code, 503)
+        self.assertEqual(r503.json()["error_code"], "UPSTREAM_UNAVAILABLE")
+
+        # 502 on ExtractionFailedError
+        self.job_queue.fail_with = ExtractionFailedError("Gemini malformed output")
+        r502 = self.client.post(f"/threads/{tid}/run", json={"raw_invoice_text": "invoice"})
+        self.assertEqual(r502.status_code, 502)
+        self.assertEqual(r502.json()["error_code"], "EXTRACTION_FAILED")
+
+    def test_metrics_endpoint_exposes_prometheus_counters(self):
+        r = self.client.get("/metrics")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("text/plain", r.headers["content-type"])
+        self.assertIn("invoice_workflow_runs_total", r.text)
+        self.assertIn("invoice_workflow_duration_seconds", r.text)
+        self.assertIn("invoice_workflow_escalations_total", r.text)
+
+    def test_request_id_log_filter_attaches_contextvar(self):
+        log_filter = RequestIdLogFilter()
+        record = logging.LogRecord("test", logging.INFO, __file__, 1, "hello", (), None)
+        token = set_request_id("req-log-xyz")
+        try:
+            self.assertTrue(log_filter.filter(record))
+            self.assertEqual(record.request_id, "req-log-xyz")
+        finally:
+            reset_request_id(token)
 
     def test_stuck_running_thread_is_marked_failed_on_poll(self):
         tid = self.client.post("/threads", json={"title": "Stuck"}).json()["thread_id"]

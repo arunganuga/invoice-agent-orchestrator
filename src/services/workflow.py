@@ -1,13 +1,24 @@
 from datetime import datetime, timedelta, timezone
 import logging
 import secrets
+import time
 from typing import Any
 
 from langfuse import propagate_attributes
 from langfuse.langchain import CallbackHandler
 from langgraph.types import Command
 
-from src.core.errors import InvalidTransitionError, ThreadNotFoundError
+from src.core.errors import (
+    InvalidTransitionError,
+    ThreadNotFoundError,
+    ValidationInputError,
+)
+from src.core.metrics import (
+    WORKFLOW_DURATION_SECONDS,
+    WORKFLOW_ESCALATIONS_TOTAL,
+    WORKFLOW_RUNS_TOTAL,
+)
+from src.core.observability import get_request_id
 from src.domain.enums import Decision, WorkflowStatus
 from src.domain.ports import JobQueue
 from src.repositories.decisions import DecisionRepository
@@ -115,7 +126,7 @@ class WorkflowService:
 
     async def enqueue_run(self, thread_id: str, raw_invoice_text: str) -> dict:
         if len(raw_invoice_text) > self._max_invoice_chars:
-            raise ValueError(
+            raise ValidationInputError(
                 f"raw_invoice_text exceeds max length of {self._max_invoice_chars} characters"
             )
         queue = self._require_job_queue()
@@ -126,8 +137,13 @@ class WorkflowService:
             next_status=WorkflowStatus.RUNNING.value,
         )
 
+        request_id = get_request_id()
         try:
-            job_id = await queue.enqueue_run(thread_id, raw_invoice_text)
+            job_id = await queue.enqueue_run(
+                thread_id,
+                raw_invoice_text,
+                request_id=request_id,
+            )
         except Exception as exc:
             self._thread_repo.update_status(
                 thread_id,
@@ -170,8 +186,13 @@ class WorkflowService:
             self._thread_repo.update_status(thread_id, current["status"])
             raise InvalidTransitionError(f"Thread '{thread_id}' is not awaiting human review")
 
+        request_id = get_request_id()
         try:
-            job_id = await queue.enqueue_resume(thread_id, decision)
+            job_id = await queue.enqueue_resume(
+                thread_id,
+                decision,
+                request_id=request_id,
+            )
         except Exception as exc:
             self._thread_repo.update_status(
                 thread_id,
@@ -207,15 +228,22 @@ class WorkflowService:
 
     def execute_run(self, thread_id: str, raw_invoice_text: str) -> dict:
         """Runs the workflow graph synchronously (called by the Arq worker)."""
+        started = time.perf_counter()
         config = self._graph_config(thread_id)
         initial_state = new_invoice_state(
             thread_id=thread_id,
             raw_invoice_text=raw_invoice_text,
         )
         try:
-            with propagate_attributes(session_id=thread_id, tags=["invoice-pipeline", "run"]):
+            with propagate_attributes(
+                session_id=thread_id,
+                tags=["invoice-pipeline", "run"],
+                metadata={"request_id": get_request_id()},
+            ):
                 self._graph_app.invoke(initial_state, config=config)
         except Exception as exc:
+            WORKFLOW_DURATION_SECONDS.labels(action="run").observe(time.perf_counter() - started)
+            WORKFLOW_RUNS_TOTAL.labels(action="run", outcome=WorkflowStatus.FAILED.value).inc()
             logger.exception("Workflow execution failed in worker (thread_id=%s)", thread_id)
             self._thread_repo.update_status(
                 thread_id,
@@ -228,15 +256,26 @@ class WorkflowService:
             thread_id, fallback_status=WorkflowStatus.FAILED.value
         )
         self._thread_repo.update_status(thread_id, result["status"], error_message=None)
+        WORKFLOW_DURATION_SECONDS.labels(action="run").observe(time.perf_counter() - started)
+        WORKFLOW_RUNS_TOTAL.labels(action="run", outcome=result["status"]).inc()
+        if result["status"] == WorkflowStatus.AWAITING_REVIEW.value:
+            WORKFLOW_ESCALATIONS_TOTAL.inc()
         return result
 
     def execute_resume(self, thread_id: str, decision: Decision) -> dict:
         """Resumes an interrupted workflow synchronously (called by the Arq worker)."""
+        started = time.perf_counter()
         config = self._graph_config(thread_id)
         try:
-            with propagate_attributes(session_id=thread_id, tags=["invoice-pipeline", "resume"]):
+            with propagate_attributes(
+                session_id=thread_id,
+                tags=["invoice-pipeline", "resume"],
+                metadata={"request_id": get_request_id()},
+            ):
                 self._graph_app.invoke(Command(resume=decision.value), config=config)
         except Exception as exc:
+            WORKFLOW_DURATION_SECONDS.labels(action="resume").observe(time.perf_counter() - started)
+            WORKFLOW_RUNS_TOTAL.labels(action="resume", outcome=WorkflowStatus.FAILED.value).inc()
             logger.exception("Workflow resume failed in worker (thread_id=%s)", thread_id)
             after_err = self._build_snapshot(
                 thread_id, fallback_status=WorkflowStatus.FAILED.value
@@ -257,6 +296,8 @@ class WorkflowService:
             thread_id, fallback_status=WorkflowStatus.FAILED.value
         )
         self._thread_repo.update_status(thread_id, result["status"], error_message=None)
+        WORKFLOW_DURATION_SECONDS.labels(action="resume").observe(time.perf_counter() - started)
+        WORKFLOW_RUNS_TOTAL.labels(action="resume", outcome=result["status"]).inc()
         return result
 
     def delete_thread(self, thread_id: str) -> dict:

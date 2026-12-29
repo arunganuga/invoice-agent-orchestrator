@@ -4,6 +4,9 @@ from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from langfuse import observe
 from pinecone import Pinecone
 
+from src.core.errors import UpstreamUnavailableError
+from src.core.metrics import UPSTREAM_ERRORS_TOTAL
+
 
 def resolve_pinecone_index_host(pc: Pinecone, index_name: str, pinecone_host: str) -> str:
     index_host = pc.describe_index(name=index_name).host
@@ -21,12 +24,16 @@ class PineconeContractSearch:
     @observe(name="pinecone_contract_search", as_type="retriever")
     def search(self, vendor_id: str, query: str, top_k: int) -> list[str]:
         """Semantically searches Pinecone for contract clauses matching a vendor."""
-        query_vec = self._embeddings.embed_query(query)
-        query_filter = {"vendor_id": {"$eq": vendor_id}}
-        results = self._index.query(
-            vector=query_vec,
-            filter=query_filter,
-            top_k=top_k,
-            include_metadata=True,
-        )
-        return [match["metadata"]["text"] for match in results["matches"]]
+        try:
+            query_vec = self._embeddings.embed_query(query)
+            query_filter = {"vendor_id": {"$eq": vendor_id}}
+            results = self._index.query(
+                vector=query_vec,
+                filter=query_filter,
+                top_k=top_k,
+                include_metadata=True,
+            )
+            return [match["metadata"]["text"] for match in results["matches"]]
+        except Exception as exc:
+            UPSTREAM_ERRORS_TOTAL.labels(service="pinecone").inc()
+            raise UpstreamUnavailableError("pinecone", str(exc)) from exc

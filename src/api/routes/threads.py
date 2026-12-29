@@ -1,6 +1,4 @@
-import logging
-
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Query, status
 
 from src.api.deps import get_workflow_service
 from src.api.dto import (
@@ -12,10 +10,8 @@ from src.api.dto import (
     ThreadResponse,
     ThreadSummaryResponse,
 )
-from src.core.errors import InvalidTransitionError, ThreadNotFoundError
 from src.services import WorkflowService
 
-logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/threads", tags=["threads"])
 
 
@@ -37,10 +33,7 @@ def delete_thread(
     thread_id: str,
     service: WorkflowService = Depends(get_workflow_service),
 ):
-    try:
-        return service.delete_thread(thread_id)
-    except ThreadNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return service.delete_thread(thread_id)
 
 
 @router.get("/{thread_id}", response_model=ThreadResponse)
@@ -49,10 +42,7 @@ def get_thread(
     include_raw: bool = Query(default=False),
     service: WorkflowService = Depends(get_workflow_service),
 ):
-    try:
-        return service.get_snapshot(thread_id, include_raw=include_raw)
-    except ThreadNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return service.get_snapshot(thread_id, include_raw=include_raw)
 
 
 @router.post(
@@ -65,17 +55,7 @@ async def run_thread(
     req: RunInvoiceReq,
     service: WorkflowService = Depends(get_workflow_service),
 ):
-    try:
-        return await service.enqueue_run(thread_id, req.raw_invoice_text)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except ThreadNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except InvalidTransitionError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.exception("Failed to enqueue workflow run for thread_id=%s", thread_id)
-        raise HTTPException(status_code=500, detail="Failed to enqueue workflow run") from exc
+    return await service.enqueue_run(thread_id, req.raw_invoice_text)
 
 
 @router.post(
@@ -88,17 +68,9 @@ async def resume_thread(
     req: ResumeReq,
     service: WorkflowService = Depends(get_workflow_service),
 ):
-    try:
-        return await service.enqueue_resume(
-            thread_id,
-            req.decision,
-            reviewer=req.reviewer,
-            comment=req.comment,
-        )
-    except ThreadNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except InvalidTransitionError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.exception("Failed to enqueue workflow resume for thread_id=%s", thread_id)
-        raise HTTPException(status_code=500, detail="Failed to enqueue workflow resume") from exc
+    return await service.enqueue_resume(
+        thread_id,
+        req.decision,
+        reviewer=req.reviewer,
+        comment=req.comment,
+    )
