@@ -10,6 +10,7 @@ from langgraph.types import Command
 from src.core.errors import InvalidTransitionError, ThreadNotFoundError
 from src.domain.enums import Decision, WorkflowStatus
 from src.domain.ports import JobQueue
+from src.repositories.decisions import DecisionRepository
 from src.repositories.threads import ThreadRecord, ThreadRepository
 from src.workflow.state import new_invoice_state
 
@@ -25,12 +26,14 @@ class WorkflowService:
         thread_repo: ThreadRepository,
         graph_app: Any,
         checkpointer: Any,
+        decision_repo: DecisionRepository | None = None,
         job_queue: JobQueue | None = None,
-        thread_id_bytes: int = 4,
+        thread_id_bytes: int = 16,
         max_invoice_chars: int = 50_000,
         stuck_running_timeout_seconds: int = 360,
     ) -> None:
         self._thread_repo = thread_repo
+        self._decision_repo = decision_repo
         self._graph_app = graph_app
         self._checkpointer = checkpointer
         self._job_queue = job_queue
@@ -59,7 +62,7 @@ class WorkflowService:
             "status": record.status,
         }
 
-    def get_snapshot(self, thread_id: str) -> dict:
+    def get_snapshot(self, thread_id: str, *, include_raw: bool = False) -> dict:
         record = self._thread_repo.get(thread_id)
         if record is None:
             raise ThreadNotFoundError(thread_id)
@@ -82,6 +85,7 @@ class WorkflowService:
                     fallback_status=WorkflowStatus.FAILED.value,
                     override_status=WorkflowStatus.FAILED.value,
                     error_message=timeout_msg,
+                    include_raw=include_raw,
                 )
 
             return self._build_snapshot(
@@ -90,12 +94,14 @@ class WorkflowService:
                 override_status=WorkflowStatus.RUNNING.value,
                 default_active_nodes=["extract"],
                 error_message=None,
+                include_raw=include_raw,
             )
 
         result = self._build_snapshot(
             thread_id,
             fallback_status=record.status,
             error_message=record.error_message,
+            include_raw=include_raw,
         )
         if result["status"] != record.status and record.status != WorkflowStatus.FAILED.value:
             logger.info(
@@ -141,7 +147,14 @@ class WorkflowService:
         snapshot["job_id"] = job_id
         return snapshot
 
-    async def enqueue_resume(self, thread_id: str, decision: Decision) -> dict:
+    async def enqueue_resume(
+        self,
+        thread_id: str,
+        decision: Decision,
+        *,
+        reviewer: str | None = None,
+        comment: str | None = None,
+    ) -> dict:
         queue = self._require_job_queue()
 
         self._thread_repo.lock_for_transition(
@@ -167,10 +180,19 @@ class WorkflowService:
             )
             raise
 
+        if self._decision_repo is not None:
+            self._decision_repo.record(
+                thread_id=thread_id,
+                decision=decision,
+                reviewer=reviewer,
+                comment=comment,
+            )
+
         logger.info(
-            "Enqueued invoice resume job (thread_id=%s, decision=%s, job_id=%s)",
+            "Enqueued invoice resume job (thread_id=%s, decision=%s, reviewer=%s, job_id=%s)",
             thread_id,
             decision.value,
+            reviewer,
             job_id,
         )
         snapshot = self._build_snapshot(
@@ -267,6 +289,20 @@ class WorkflowService:
             "callbacks": [CallbackHandler()],
         }
 
+    def _list_decisions(self, thread_id: str) -> list[dict]:
+        if self._decision_repo is None:
+            return []
+        return [
+            {
+                "id": d.id,
+                "decision": d.decision,
+                "reviewer": d.reviewer,
+                "comment": d.comment,
+                "decided_at": d.decided_at.isoformat(),
+            }
+            for d in self._decision_repo.list_for_thread(thread_id)
+        ]
+
     def _build_snapshot(
         self,
         thread_id: str,
@@ -275,6 +311,7 @@ class WorkflowService:
         override_status: str | None = None,
         default_active_nodes: list[str] | None = None,
         error_message: str | None = None,
+        include_raw: bool = False,
     ) -> dict:
         snapshot = self._graph_app.get_state({"configurable": {"thread_id": thread_id}})
         interrupt_data = None
@@ -282,6 +319,11 @@ class WorkflowService:
             interrupt_data = snapshot.tasks[0].interrupts[0].value
 
         values = snapshot.values or {}
+        has_invoice = bool(values.get("raw_invoice_text"))
+        shaped_state = dict(values)
+        if not include_raw:
+            shaped_state.pop("raw_invoice_text", None)
+
         active_nodes = list(snapshot.next) if snapshot.next else []
 
         if override_status is not None:
@@ -301,7 +343,9 @@ class WorkflowService:
             "thread_id": thread_id,
             "status": status,
             "active_nodes": active_nodes,
-            "state": values,
+            "has_invoice": has_invoice,
+            "state": shaped_state,
             "interrupt": interrupt_data,
             "error": error_message,
+            "decisions": self._list_decisions(thread_id),
         }

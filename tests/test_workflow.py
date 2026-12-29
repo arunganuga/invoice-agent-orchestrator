@@ -31,6 +31,7 @@ from src.domain.rules import (
     ValidationContext,
 )
 from src.domain.schemas import AuditResult, ExtractedInvoice, LineItem, PurchaseOrder
+from src.repositories.decisions import DecisionRecord
 from src.repositories.threads import ThreadRecord
 from src.services import WorkflowService
 from src.workflow.graph import (
@@ -110,6 +111,33 @@ class FakeJobQueue:
         job_id = f"job-resume-{len(self.enqueued) + 1}"
         self.enqueued.append(("resume", thread_id, decision.value))
         return job_id
+
+
+class FakeDecisionRepository:
+    def __init__(self) -> None:
+        self._records: list[DecisionRecord] = []
+
+    def record(
+        self,
+        *,
+        thread_id: str,
+        decision: Decision,
+        reviewer: str | None = None,
+        comment: str | None = None,
+    ) -> DecisionRecord:
+        rec = DecisionRecord(
+            id=len(self._records) + 1,
+            thread_id=thread_id,
+            decision=decision.value,
+            reviewer=reviewer,
+            comment=comment,
+            decided_at=datetime.now(timezone.utc),
+        )
+        self._records.append(rec)
+        return rec
+
+    def list_for_thread(self, thread_id: str) -> list[DecisionRecord]:
+        return [r for r in reversed(self._records) if r.thread_id == thread_id]
 
 
 class FakeThreadRepository:
@@ -482,9 +510,11 @@ class TestApiEndpoints(unittest.TestCase):
         self.checkpointer = MemorySaver()
         self.graph_app = build_graph(deps, checkpointer=self.checkpointer)
         self.thread_repo = FakeThreadRepository()
+        self.decision_repo = FakeDecisionRepository()
         self.job_queue = FakeJobQueue()
         self.service = WorkflowService(
             thread_repo=self.thread_repo,
+            decision_repo=self.decision_repo,
             graph_app=self.graph_app,
             checkpointer=self.checkpointer,
             job_queue=self.job_queue,
@@ -511,6 +541,7 @@ class TestApiEndpoints(unittest.TestCase):
             graph_deps=deps,
             graph_app=self.graph_app,
             thread_repo=self.thread_repo,
+            decision_repo=self.decision_repo,
             workflow_service=self.service,
         )
         api_app.dependency_overrides[get_container] = lambda: self.container
@@ -586,16 +617,43 @@ class TestApiEndpoints(unittest.TestCase):
         self.assertEqual(waiting["status"], WorkflowStatus.AWAITING_REVIEW)
         self.assertEqual(waiting["interrupt"]["discrepancies"], ["Rush cap exceeded"])
 
-        # Enqueue resume -> 202
-        resumed_resp = client.post(f"/threads/{tid}/resume", json={"decision": "approve"})
+        # Enqueue resume with reviewer + comment audit trail -> 202
+        resumed_resp = client.post(
+            f"/threads/{tid}/resume",
+            json={
+                "decision": "approve",
+                "reviewer": "alice@acme.com",
+                "comment": "Pre-approved rush shipment via email",
+            },
+        )
         self.assertEqual(resumed_resp.status_code, 202)
         self.assertEqual(resumed_resp.json()["status"], WorkflowStatus.RUNNING)
         self.assertEqual(self.job_queue.enqueued[-1], ("resume", tid, "approve"))
 
-        # Worker finishes resume -> PAID
+        # Worker finishes resume -> PAID & decision audit trail visible
         self.service.execute_resume(tid, Decision.APPROVE)
         done = client.get(f"/threads/{tid}").json()
         self.assertEqual(done["status"], WorkflowStatus.PAID)
+        self.assertEqual(len(done["decisions"]), 1)
+        self.assertEqual(done["decisions"][0]["decision"], "approve")
+        self.assertEqual(done["decisions"][0]["reviewer"], "alice@acme.com")
+        self.assertEqual(done["decisions"][0]["comment"], "Pre-approved rush shipment via email")
+
+    def test_thread_id_is_128_bit_and_raw_invoice_text_omitted_by_default(self):
+        created = self.client.post("/threads", json={"title": "Shaping"}).json()
+        tid = created["thread_id"]
+        # "thread-" (7) + 32 hex chars (16 bytes = 128 bits)
+        self.assertEqual(len(tid), 39)
+
+        self.client.post(f"/threads/{tid}/run", json={"raw_invoice_text": "SECRET INVOICE TEXT"})
+        self.service.execute_run(tid, "SECRET INVOICE TEXT")
+
+        default_snap = self.client.get(f"/threads/{tid}").json()
+        self.assertTrue(default_snap["has_invoice"])
+        self.assertNotIn("raw_invoice_text", default_snap["state"])
+
+        raw_snap = self.client.get(f"/threads/{tid}?include_raw=true").json()
+        self.assertEqual(raw_snap["state"]["raw_invoice_text"], "SECRET INVOICE TEXT")
 
     def test_stuck_running_thread_is_marked_failed_on_poll(self):
         tid = self.client.post("/threads", json={"title": "Stuck"}).json()["thread_id"]

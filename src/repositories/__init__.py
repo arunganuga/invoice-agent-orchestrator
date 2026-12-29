@@ -1,3 +1,8 @@
+from src.repositories.decisions import (
+    DecisionRecord,
+    DecisionRepository,
+    PostgresDecisionRepository,
+)
 from src.repositories.threads import (
     PostgresThreadRepository,
     ThreadRecord,
@@ -5,6 +10,9 @@ from src.repositories.threads import (
 )
 
 __all__ = [
+    "DecisionRecord",
+    "DecisionRepository",
+    "PostgresDecisionRepository",
     "PostgresThreadRepository",
     "ThreadRecord",
     "ThreadRepository",

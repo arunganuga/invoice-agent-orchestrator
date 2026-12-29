@@ -34,7 +34,7 @@ class Settings(BaseSettings):
     auto_approve_max_total: float = Field(default=10000.0, gt=0)
     contract_search_top_k: int = Field(default=2, ge=1)
     max_invoice_chars: int = Field(default=50_000, ge=1)
-    thread_id_bytes: int = Field(default=4, ge=4, le=16)
+    thread_id_bytes: int = Field(default=16, ge=4, le=16)
 
     worker_job_timeout_seconds: int = Field(default=300, ge=10)
     worker_max_tries: int = Field(default=2, ge=1)

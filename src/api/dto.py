@@ -1,3 +1,5 @@
+from typing import Any
+
 from pydantic import BaseModel, Field, field_validator
 
 from src.domain.enums import Decision
@@ -13,6 +15,8 @@ class RunInvoiceReq(BaseModel):
 
 class ResumeReq(BaseModel):
     decision: Decision
+    reviewer: str | None = Field(default=None, max_length=120)
+    comment: str | None = Field(default=None, max_length=1000)
 
     @field_validator("decision", mode="before")
     @classmethod
@@ -20,3 +24,51 @@ class ResumeReq(BaseModel):
         if isinstance(value, str):
             return value.strip().lower()
         return value
+
+    @field_validator("reviewer", "comment", mode="before")
+    @classmethod
+    def strip_optional_text(cls, value: str | None) -> str | None:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return cleaned or None
+        return value
+
+
+class ThreadSummaryResponse(BaseModel):
+    thread_id: str
+    title: str
+    status: str
+    created_at: str
+    error: str | None = None
+
+
+class CreateThreadResponse(BaseModel):
+    thread_id: str
+    title: str
+    status: str
+
+
+class DeleteThreadResponse(BaseModel):
+    message: str
+    thread_id: str
+    deleted: str
+
+
+class DecisionResponse(BaseModel):
+    id: int
+    decision: str
+    reviewer: str | None = None
+    comment: str | None = None
+    decided_at: str
+
+
+class ThreadResponse(BaseModel):
+    thread_id: str
+    status: str
+    active_nodes: list[str] = Field(default_factory=list)
+    has_invoice: bool = False
+    state: dict[str, Any] = Field(default_factory=dict)
+    interrupt: dict[str, Any] | None = None
+    error: str | None = None
+    job_id: str | None = None
+    decisions: list[DecisionResponse] = Field(default_factory=list)

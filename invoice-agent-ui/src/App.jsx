@@ -1,7 +1,7 @@
 // frontend/src/App.jsx
 import { useState, useEffect, useCallback } from "react";
 
-const API = "http://localhost:8000";
+const API = import.meta.env.VITE_API_URL || "http://localhost:8000";
 
 const SAMPLE_INVOICE = `Hi Finance Team,
 Please process payment for Acme Corp (Vendor ID: VEND-101) under PO-8841.
@@ -29,6 +29,9 @@ export default function App() {
   const [activeId, setActiveId] = useState(null);
   const [threadData, setThreadData] = useState(null);
   const [invoiceText, setInvoiceText] = useState(SAMPLE_INVOICE);
+  const [reviewer, setReviewer] = useState("");
+  const [comment, setComment] = useState("");
+  const [showRaw, setShowRaw] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [requestError, setRequestError] = useState(null);
 
@@ -39,14 +42,22 @@ export default function App() {
     }
   }, []);
 
-  const selectThread = useCallback(async (id) => {
-    setActiveId(id);
-    setRequestError(null);
-    const res = await fetch(`${API}/threads/${id}`);
+  const fetchThread = useCallback(async (id, includeRaw = false) => {
+    const qs = includeRaw ? "?include_raw=true" : "";
+    const res = await fetch(`${API}/threads/${id}${qs}`);
     if (res.ok) {
       setThreadData(await res.json());
     }
   }, []);
+
+  const selectThread = useCallback(async (id) => {
+    setActiveId(id);
+    setShowRaw(false);
+    setReviewer("");
+    setComment("");
+    setRequestError(null);
+    await fetchThread(id, false);
+  }, [fetchThread]);
 
   useEffect(() => {
     loadThreads();
@@ -109,6 +120,7 @@ export default function App() {
     if (!activeId || !invoiceText.trim()) return;
     setSubmitting(true);
     setRequestError(null);
+    setShowRaw(false);
     try {
       const res = await fetch(`${API}/threads/${activeId}/run`, {
         method: "POST",
@@ -134,13 +146,19 @@ export default function App() {
       const res = await fetch(`${API}/threads/${activeId}/resume`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ decision }),
+        body: JSON.stringify({
+          decision,
+          reviewer: reviewer.trim() || null,
+          comment: comment.trim() || null,
+        }),
       });
       const data = await res.json();
       if (!res.ok) {
         setRequestError(data.detail || `Request failed (${res.status})`);
         return;
       }
+      setReviewer("");
+      setComment("");
       setThreadData(data);
       await loadThreads();
     } finally {
@@ -148,11 +166,22 @@ export default function App() {
     }
   };
 
+  const toggleRawInvoice = async () => {
+    if (!activeId) return;
+    const next = !showRaw;
+    setShowRaw(next);
+    if (next && !threadData?.state?.raw_invoice_text) {
+      await fetchThread(activeId, true);
+    }
+  };
+
   const state = threadData?.state || {};
+  const hasInvoice = Boolean(threadData?.has_invoice || state.raw_invoice_text);
+  const decisions = threadData?.decisions || [];
   const busy = submitting || isRunning;
   const canSubmitInvoice =
     !isRunning &&
-    (!state.raw_invoice_text || threadData?.status === "FAILED");
+    (!hasInvoice || threadData?.status === "FAILED");
 
   return (
     <div style={{ display: "flex", height: "100vh", fontFamily: "system-ui, sans-serif", color: "#111" }}>
@@ -203,9 +232,9 @@ export default function App() {
           <p style={{ color: "#666" }}>Select a thread or click <strong>+ New Thread</strong> to start an invoice review.</p>
         ) : (
           <div style={{ maxWidth: 800, margin: "0 auto", display: "flex", flexDirection: "column", gap: 20 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <h2 style={{ margin: 0 }}>Thread: {activeId}</h2>
-              <span style={{ padding: "4px 10px", borderRadius: 12, background: "#e2e8f0", fontSize: 12, fontWeight: 600 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+              <h2 style={{ margin: 0, fontSize: 18, wordBreak: "break-all" }}>Thread: {activeId}</h2>
+              <span style={{ padding: "4px 10px", borderRadius: 12, background: "#e2e8f0", fontSize: 12, fontWeight: 600, flexShrink: 0 }}>
                 {threadData?.status}
               </span>
             </div>
@@ -256,6 +285,22 @@ export default function App() {
                 <ul>
                   {threadData.interrupt.discrepancies.map((d, i) => <li key={i}>{d}</li>)}
                 </ul>
+                <div style={{ display: "grid", gap: 8, marginBottom: 12 }}>
+                  <input
+                    type="text"
+                    placeholder="Reviewer name or email (optional)"
+                    value={reviewer}
+                    onChange={(e) => setReviewer(e.target.value)}
+                    style={{ padding: 8, borderRadius: 6, border: "1px solid #d97706", background: "#fff" }}
+                  />
+                  <input
+                    type="text"
+                    placeholder="Justification / audit comment (optional)"
+                    value={comment}
+                    onChange={(e) => setComment(e.target.value)}
+                    style={{ padding: 8, borderRadius: 6, border: "1px solid #d97706", background: "#fff" }}
+                  />
+                </div>
                 <div style={{ display: "flex", gap: 10 }}>
                   <button
                     onClick={() => handleDecision("approve")}
@@ -275,11 +320,36 @@ export default function App() {
               </div>
             )}
 
+            {/* Human Decision Audit Trail */}
+            {decisions.length > 0 && (
+              <div style={{ padding: 14, borderRadius: 8, border: "1px solid #e2e8f0", background: "#fff" }}>
+                <h4 style={{ margin: "0 0 8px 0" }}>Decision Audit Trail</h4>
+                <div style={{ display: "grid", gap: 8 }}>
+                  {decisions.map((d) => (
+                    <div key={d.id} style={{ fontSize: 13, padding: 8, background: "#f8fafc", borderRadius: 6 }}>
+                      <strong>{d.decision.toUpperCase()}</strong>
+                      {d.reviewer ? ` by ${d.reviewer}` : ""} —{" "}
+                      <span style={{ color: "#666" }}>{new Date(d.decided_at).toLocaleString()}</span>
+                      {d.comment && <div style={{ marginTop: 4, color: "#334155" }}>{d.comment}</div>}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {/* Agent State Cards (stream in live as checkpoints land) */}
-            {state.raw_invoice_text && (
+            {hasInvoice && (
               <div style={{ display: "grid", gap: 12 }}>
-                <Section title="1. Raw Invoice" data={state.raw_invoice_text} />
-                <Section title={`2. Extracted Data (Attempts: ${state.retry_count})`} data={state.extracted_data} />
+                <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                  <button
+                    onClick={toggleRawInvoice}
+                    style={{ padding: "6px 12px", fontSize: 12, background: "#f1f5f9", border: "1px solid #cbd5e1", borderRadius: 6, cursor: "pointer" }}
+                  >
+                    {showRaw ? "Hide raw invoice" : "Show raw invoice"}
+                  </button>
+                </div>
+                {showRaw && <Section title="1. Raw Invoice" data={state.raw_invoice_text} />}
+                <Section title={`2. Extracted Data (Attempts: ${state.retry_count ?? 0})`} data={state.extracted_data} />
                 <Section title="3. Purchase Order Record (Postgres)" data={state.po_record} />
                 <Section title="4. Contract Audit (Pinecone + Gemini)" data={state.audit_result} />
                 <Section title="5. Risk Assessment" data={state.risk_result} />

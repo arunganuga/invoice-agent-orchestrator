@@ -20,7 +20,12 @@ from src.adapters import (
 )
 from src.core.config import Settings, load_settings
 from src.domain.ports import JobQueue
-from src.repositories import PostgresThreadRepository, ThreadRepository
+from src.repositories import (
+    DecisionRepository,
+    PostgresDecisionRepository,
+    PostgresThreadRepository,
+    ThreadRepository,
+)
 from src.services import WorkflowService
 from src.workflow.graph import GraphDeps, build_graph
 
@@ -36,6 +41,7 @@ class AppContainer:
     graph_deps: GraphDeps
     graph_app: Any
     thread_repo: ThreadRepository
+    decision_repo: DecisionRepository
     workflow_service: WorkflowService
 
 
@@ -99,8 +105,10 @@ def create_container(
             )
             graph_app = build_graph(deps=graph_deps, checkpointer=checkpointer)
             thread_repo = PostgresThreadRepository(db_pool)
+            decision_repo = PostgresDecisionRepository(db_pool)
             workflow_service = WorkflowService(
                 thread_repo=thread_repo,
+                decision_repo=decision_repo,
                 graph_app=graph_app,
                 checkpointer=checkpointer,
                 job_queue=job_queue,
@@ -117,6 +125,7 @@ def create_container(
                 graph_deps=graph_deps,
                 graph_app=graph_app,
                 thread_repo=thread_repo,
+                decision_repo=decision_repo,
                 workflow_service=workflow_service,
             )
         finally:
