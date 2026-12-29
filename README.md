@@ -228,7 +228,8 @@ sequenceDiagram
 | Relational DB & Migrations | PostgreSQL 16 (`psycopg[binary]`, `psycopg_pool.ConnectionPool`, **Alembic**) |
 | Job Queue & Idempotency | Redis 7 (**Arq** async worker + `redis-py` atomic `NX EX` lock) |
 | API Server & Config | FastAPI + Pydantic v2 + `pydantic-settings` |
-| Observability | Langfuse (`langfuse.langchain.CallbackHandler`, `@observe`, `propagate_attributes`) |
+| Observability | Langfuse (`CallbackHandler`, `@observe`, `propagate_attributes`), `X-Request-ID` (`contextvars`), **Prometheus** (`/metrics`) |
+| Testing | `pytest`, `pytest-cov`, `testcontainers` (PostgreSQL 16 + Redis 7) |
 | Frontend SPA | React 19 + Vite (`invoice-agent-ui`) |
 | Package Manager | `uv` (Python >= 3.12), `npm` (Frontend) |
 
@@ -238,25 +239,35 @@ sequenceDiagram
 
 ```text
 invoice-agent-orchestrator/
+├── .env.example                # All backend Settings & observability env vars
+├── .python-version             # Pinned Python version for uv
+├── alembic.ini                 # Alembic migration config
 ├── alembic/
 │   ├── env.py                  # Loads Settings.database_url for migrations
 │   └── versions/               # 0001 workflow_threads, 0002 workflow_decisions, 0003 error_message
-├── alembic.ini                 # Alembic migration config
 ├── docker-compose.yml          # Local Postgres, Redis, and Pinecone Local services
-├── pyproject.toml              # Project dependencies (uv)
+├── pyproject.toml              # Project dependencies, pytest & coverage config
+├── uv.lock                     # Reproducible dependency lockfile
 ├── invoice-agent-ui/           # React + Vite SPA with live 1s polling & HITL UI
+│   ├── .env.example            # VITE_API_URL config
 │   └── src/App.jsx
 ├── scripts/
 │   ├── demo_cli.py             # Interactive CLI runner reusing create_container()
 │   ├── seed_postgres.py        # Seeds sample purchase_orders rows in PostgreSQL
-│   └── seed_pinecone.py        # Embeds and upserts sample vendor contract clauses
+│   ├── seed_pinecone.py        # Embeds and upserts sample vendor contract clauses
+│   └── smoke_gemini.py         # Quick Gemini connectivity smoke check
 ├── tests/
-│   └── test_workflow.py        # Offline unit tests using in-memory fakes (33 tests)
+│   ├── conftest.py             # Shared test env setup (Langfuse off, strict msgpack on)
+│   ├── fakes.py                # Lightweight in-memory fakes & graph factories
+│   ├── unit/                   # 50 offline per-module unit & API tests
+│   └── integration/            # 5 Docker testcontainers tests (Postgres 16 + Redis 7)
 └── src/
-    ├── core/                   # App-wide config, DI container & errors
-    │   ├── config.py           # pydantic-settings BaseSettings & logging setup
+    ├── core/                   # App-wide config, DI container, errors, metrics & request-ID contextvars
+    │   ├── config.py           # pydantic-settings BaseSettings & structured logging setup
     │   ├── container.py        # Composition root (pooled clients, adapters, checkpointer, services)
-    │   └── errors.py           # Domain exceptions (ThreadNotFoundError, InvalidTransitionError)
+    │   ├── errors.py           # Domain exception hierarchy (AppError -> 404/409/422/502/503)
+    │   ├── metrics.py          # Prometheus counters & histograms
+    │   └── observability.py    # contextvars request_id & RequestIdLogFilter
     ├── domain/                 # Pure domain layer (zero framework/DB imports)
     │   ├── enums.py            # WorkflowStatus & Decision StrEnums
     │   ├── schemas.py          # Pydantic models (LineItem, ExtractedInvoice, PurchaseOrder, AuditResult)
@@ -268,13 +279,15 @@ invoice-agent-orchestrator/
     │   ├── nodes.py            # Graph nodes receiving narrow protocol/rule dependencies
     │   └── graph.py            # GraphDeps & StateGraph builder/routers
     ├── adapters/               # Concrete Gemini, Postgres PO, Pinecone, Redis Lock, and Arq adapters
-    ├── repositories/           # ThreadRepository protocol & PostgresThreadRepository (FOR UPDATE locking)
+    ├── repositories/           # PostgresThreadRepository (FOR UPDATE) & PostgresDecisionRepository
     ├── services/               # WorkflowService (lifecycle, guards, enqueue/execute, reconciliation)
-    ├── api/                    # FastAPI transport layer (app, deps, DTOs, route modules)
+    ├── api/                    # FastAPI transport layer (app, deps, DTOs, middleware, exception handlers, routes)
     │   ├── app.py
     │   ├── deps.py
     │   ├── dto.py
-    │   └── routes/             # health.py, threads.py
+    │   ├── exceptions.py
+    │   ├── middleware.py
+    │   └── routes/             # health.py (/health, /ready, /metrics), threads.py (/threads*)
     └── worker/                 # Arq background worker entrypoint
         └── main.py
 ```
@@ -292,22 +305,13 @@ invoice-agent-orchestrator/
 - A [Langfuse](https://langfuse.com/) project (for LLM & tool tracing)
 
 ### 2. Configure environment variables
-Create a `.env` file in the project root:
+Copy `.env.example` to `.env` in the project root (and optionally `invoice-agent-ui/.env.example` to `invoice-agent-ui/.env` for `VITE_API_URL`):
 
-```env
-DATABASE_URL=postgresql://admin:password123@localhost:5432/invoice_erp
-REDIS_URL=redis://localhost:6379/0
-GOOGLE_API_KEY=your-google-api-key
-
-# Any dummy string works for Pinecone Local
-PINECONE_API_KEY=pclocal
-PINECONE_HOST=http://localhost:5080
-
-# Langfuse Observability
-LANGFUSE_PUBLIC_KEY=your-langfuse-public-key
-LANGFUSE_SECRET_KEY=your-langfuse-secret-key
-LANGFUSE_BASE_URL=https://cloud.langfuse.com
+```bash
+cp .env.example .env
 ```
+
+Fill in at minimum `DATABASE_URL` and `GOOGLE_API_KEY` (see `.env.example` for all configurable pool, retry, threshold, worker, and Langfuse settings).
 
 ### 3. Start local services
 ```bash
@@ -361,7 +365,7 @@ uv run arq src.worker.main.WorkerSettings
 CORS is preconfigured for `http://localhost:5173` (overridable via `CORS_ORIGINS`).
 
 ### Option C: React SPA (`invoice-agent-ui`)
-The `invoice-agent-ui` directory contains a React + Vite single-page application that connects to the FastAPI backend at `http://localhost:8000`.
+The `invoice-agent-ui` directory contains a React + Vite single-page application (API base URL configurable via `VITE_API_URL`, defaulting to `http://localhost:8000`).
 
 1. Start the FastAPI server and Arq worker (Option B above) so the API is listening on `http://localhost:8000` and background jobs are processed.
 2. Install frontend dependencies and start the Vite dev server:
@@ -373,10 +377,10 @@ The `invoice-agent-ui` directory contains a React + Vite single-page application
 3. Open `http://localhost:5173` in your browser.
 
 **UI capabilities (`src/App.jsx`):**
-- Create, select, and delete invoice workflow threads in the left sidebar.
+- Create, select, and delete 128-bit invoice workflow threads in the left sidebar.
 - Submit raw invoice text (pre-populated with a sample `VEND-101` / `PO-8841` invoice) — returns `202 Accepted` and polls `GET /threads/{id}` every second showing live graph step progress (`active_nodes`) as checkpoints land.
-- Inspect the live workflow state, extracted fields, PO record, contract audit, and risk results.
-- Approve or reject paused workflows when LangGraph triggers a human-in-the-loop `interrupt()`, or retry `FAILED` runs.
+- Inspect the live workflow state, extracted fields, PO record, contract audit, risk results, and on-demand raw invoice text (`?include_raw=true`).
+- Approve or reject paused workflows with optional reviewer name & audit comment (displayed in the **Decision Audit Trail**), or retry `FAILED` runs.
 
 Other available npm scripts in `invoice-agent-ui/`:
 - `npm run build` — build production assets
@@ -387,16 +391,19 @@ Other available npm scripts in `invoice-agent-ui/`:
 
 ## API Endpoints
 
+Every response includes an `X-Request-ID` header (echoed from the request or generated), and all domain errors return `{"detail", "error_code", "request_id"}` via centralized exception handlers (`404` / `409` / `422` / `502` / `503`).
+
 | Method | Path | Status | Description |
 | --- | --- | --- | --- |
 | `GET` | `/health` | `200` | Liveness probe |
 | `GET` | `/ready` | `200` / `503` | Readiness probe verifying PostgreSQL (`SELECT 1`) and Redis (`PING`) |
+| `GET` | `/metrics` | `200` | Prometheus metrics exposition (`invoice_workflow_*`, `invoice_llm_errors_total`, `invoice_upstream_errors_total`) |
 | `GET` | `/threads` | `200` | List all invoice workflow threads (newest first) |
-| `POST` | `/threads` | `200` | Create a new thread (`{"title": "..."}`) |
-| `GET` | `/threads/{thread_id}` | `200` / `404` | Get live state, `active_nodes`, pending `interrupt`, and `error` (reconciles stale status & detects stuck `RUNNING` timeouts) |
+| `POST` | `/threads` | `200` | Create a new 128-bit thread (`{"title": "..."}`) |
+| `GET` | `/threads/{thread_id}` | `200` / `404` | Get live state, `active_nodes`, `decisions`, `has_invoice`, pending `interrupt`, and `error` (pass `?include_raw=true` to include `raw_invoice_text`) |
 | `DELETE` | `/threads/{thread_id}` | `200` / `404` | Idempotently delete LangGraph checkpoints first, then the thread row |
-| `POST` | `/threads/{thread_id}/run` | `202` / `404` / `409` / `422` | Enqueue an async workflow run on `{"raw_invoice_text": "..."}` (allowed only from `NEW` or `FAILED`) |
-| `POST` | `/threads/{thread_id}/resume` | `202` / `404` / `409` / `422` | Enqueue an async resume with `{"decision": "approve" \| "reject"}` (allowed only from `AWAITING_REVIEW`) |
+| `POST` | `/threads/{thread_id}/run` | `202` / `404` / `409` / `422` / `503` | Enqueue an async workflow run on `{"raw_invoice_text": "..."}` (allowed only from `NEW` or `FAILED`) |
+| `POST` | `/threads/{thread_id}/resume` | `202` / `404` / `409` / `422` / `503` | Enqueue an async resume with `{"decision": "approve" \| "reject", "reviewer"?: "...", "comment"?: "..."}` and persist audit record |
 
 ---
 
@@ -409,25 +416,30 @@ Other available npm scripts in `invoice-agent-ui/`:
 
 ---
 
-## Observability (Langfuse)
+## Observability (Request-ID, Prometheus & Langfuse)
 
-Langfuse (`langfuse>=5.3.0`) traces both LangGraph/Gemini calls and adapter-level spans:
-
-- **Worker Execution Tracing (`src/services/workflow.py` & `src/worker/main.py`)**:
-  - `execute_run` and `execute_resume` attach a fresh `CallbackHandler()` (from `langfuse.langchain`) via `config["callbacks"]`.
-  - `with propagate_attributes(session_id=thread_id, tags=[...])` groups initial runs (`["invoice-pipeline", "run"]`) and resumes (`["invoice-pipeline", "resume"]`) under the same `session_id`.
-  - `src/worker/main.py` flushes Langfuse after each job completes (`get_client().flush()`) and on worker shutdown; `src/api/app.py` flushes on FastAPI `lifespan` shutdown.
-- **Adapter-Level Instrumentation (`src/adapters/`)**:
-  - `PineconeContractSearch.search` → `@observe(name="pinecone_contract_search", as_type="retriever")`
-  - `PostgresPurchaseOrderRepository.get` → `@observe(name="postgres_po_lookup", as_type="span")`
-  - `RedisPaymentLock.acquire` → `@observe(name="redis_idempotency_lock", as_type="span")`
+- **End-to-End Request Correlation (`src/api/middleware.py`, `src/core/observability.py`)**:
+  - `RequestIdMiddleware` reads or generates `X-Request-ID`, binds it via `contextvars` so every log line carries `[req=<id>]`, propagates it through Arq job payloads into the worker process, and attaches `metadata={"request_id": ...}` to Langfuse traces.
+- **Prometheus Metrics (`src/core/metrics.py`, `GET /metrics`)**:
+  - Tracks `invoice_workflow_runs_total{action,outcome}`, `invoice_workflow_duration_seconds{action}`, `invoice_workflow_escalations_total`, `invoice_llm_errors_total{operation}`, and `invoice_upstream_errors_total{service}`.
+- **Langfuse Tracing (`src/services/workflow.py`, `src/worker/main.py`, `src/adapters/`)**:
+  - `execute_run` and `execute_resume` attach a fresh `CallbackHandler()` and group initial runs and human-in-the-loop resumes under the same `session_id=thread_id`.
+  - `src/worker/main.py` flushes Langfuse per job and on worker shutdown; `src/api/app.py` flushes on FastAPI `lifespan` shutdown.
+  - Adapter spans: `pinecone_contract_search` (`retriever`), `postgres_po_lookup` (`span`), `redis_idempotency_lock` (`span`).
 
 ---
 
 ## Testing
 
-Run the offline unit test suite (uses lightweight in-memory fakes with `LANGFUSE_TRACING_ENABLED=false` and strict msgpack verification):
+Tests are organized by type (`tests/unit/` vs. `tests/integration/`) and module, with Langfuse disabled and `LANGGRAPH_STRICT_MSGPACK=true` enabled automatically in `tests/conftest.py`:
 
 ```bash
-LANGGRAPH_STRICT_MSGPACK=true uv run python -m unittest discover -s tests -v
+# Fast offline unit & API tests (50 tests, no Docker required)
+uv run pytest tests/unit --cov=src
+
+# Real Docker PostgreSQL 16 + Redis 7 integration tests (5 tests, mocked LLM/Pinecone)
+uv run pytest -m integration
+
+# Full suite + coverage report (55 tests, ~97% coverage)
+uv run pytest --cov=src
 ```
