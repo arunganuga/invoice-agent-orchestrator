@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 import logging
 
 from langgraph.types import interrupt
@@ -10,6 +11,7 @@ from src.ports import (
     PaymentLock,
     PurchaseOrderRepository,
 )
+from src.rules import DEFAULT_RULES, Rule, ValidationContext
 from src.state import InvoiceState
 
 logger = logging.getLogger(__name__)
@@ -62,15 +64,19 @@ def audit_node(
         clauses = contract_search.search(vendor_id, item["description"], top_k=top_k)
         retrieved_clauses.update(clauses)
 
-    result = auditor.audit(data, po_record, sorted(retrieved_clauses))
+    result = auditor.audit(data, sorted(retrieved_clauses))
     dumped = result.model_dump()
     logger.info(
-        "Audit complete (run_id=%s, contract_compliant=%s, discrepancies=%d)",
+        "Audit complete (run_id=%s, contract_compliant=%s, discrepancies=%d, po_found=%s)",
         run_id,
         dumped.get("contract_compliant"),
         len(dumped.get("discrepancies", [])),
+        po_record is not None,
     )
-    return {"audit_result": dumped}
+    return {
+        "po_record": po_record.model_dump() if po_record else None,
+        "audit_result": dumped,
+    }
 
 
 def risk_node(state: InvoiceState) -> dict:
@@ -88,32 +94,32 @@ def risk_node(state: InvoiceState) -> dict:
 def validate_node(
     state: InvoiceState,
     *,
-    max_risk_score: int,
-    max_total: float,
+    rules: Sequence[Rule] = DEFAULT_RULES,
+    ctx: ValidationContext | None = None,
 ) -> dict:
     run_id = state.get("run_id", "unknown")
-    logger.info("Running deterministic validation gate (run_id=%s)", run_id)
+    validation_ctx = ctx or ValidationContext()
+    logger.info("Running deterministic validation gate (run_id=%s, rules=%d)", run_id, len(rules))
 
-    audit = state.get("audit_result") or {}
-    risk = state.get("risk_result") or {}
-    data = state.get("extracted_data") or {}
+    failures: list[str] = []
+    for rule in rules:
+        outcome = rule.evaluate(state, validation_ctx)
+        if not outcome.passed:
+            failures.append(outcome.reason or f"Validation rule '{rule.name}' failed")
 
-    if not data.get("po_number"):
+    if not failures:
         return {
-            "status": WorkflowStatus.ESCALATE.value,
-            "escalation_reason": "PO number missing after maximum extraction retries",
+            "status": WorkflowStatus.APPROVED.value,
+            "escalation_reason": None,
+            "validation_errors": [],
         }
 
-    if (
-        audit.get("contract_compliant", False)
-        and risk.get("risk_score", 100) < max_risk_score
-        and data.get("total", 0) < max_total
-    ):
-        return {"status": WorkflowStatus.APPROVED.value, "escalation_reason": None}
-
+    summary = "; ".join(failures)
+    logger.info("Validation escalated (run_id=%s, failures=%d)", run_id, len(failures))
     return {
         "status": WorkflowStatus.ESCALATE.value,
-        "escalation_reason": "Failed validation threshold or PO/compliance check.",
+        "escalation_reason": summary,
+        "validation_errors": failures,
     }
 
 
@@ -142,8 +148,10 @@ def pay_node(state: InvoiceState, *, payment_lock: PaymentLock) -> dict:
 
 def escalate_node(state: InvoiceState) -> dict:
     run_id = state.get("run_id", "unknown")
-    discrepancies = (state.get("audit_result") or {}).get("discrepancies", [])
+    validation_errors = state.get("validation_errors") or []
+    audit_discrepancies = (state.get("audit_result") or {}).get("discrepancies", [])
     reason = state.get("escalation_reason") or "Compliance check failed."
+    discrepancies = validation_errors or audit_discrepancies or [reason]
     logger.info("Pausing workflow for human review (run_id=%s, reason=%s)", run_id, reason)
 
     decision = interrupt(
@@ -151,7 +159,7 @@ def escalate_node(state: InvoiceState) -> dict:
             "message": reason,
             "vendor_id": (state.get("extracted_data") or {}).get("vendor_id", "Unknown"),
             "total": (state.get("extracted_data") or {}).get("total", 0.0),
-            "discrepancies": discrepancies or [reason],
+            "discrepancies": discrepancies,
         }
     )
 

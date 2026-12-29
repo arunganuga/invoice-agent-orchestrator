@@ -12,7 +12,6 @@ class ContractAuditor(Protocol):
     def audit(
         self,
         invoice: ExtractedInvoiceDict,
-        po_record: PurchaseOrder | None,
         clauses: list[str],
     ) -> AuditResult: ...
 

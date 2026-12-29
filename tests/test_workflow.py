@@ -22,8 +22,21 @@ from src.graph import (
 )
 from src.nodes import pay_node, validate_node
 from src.prompts import EXTRACTION_RETRY_HINT, build_extraction_messages
+from src.rules import (
+    ContractCompliant,
+    DEFAULT_RULES,
+    LineItemsSumToTotal,
+    PoExistsAndOpen,
+    PoPresent,
+    PoVendorMatchesInvoice,
+    RiskBelowThreshold,
+    RuleResult,
+    TotalBelowAutoApproveLimit,
+    TotalWithinPoMaxAmount,
+    ValidationContext,
+)
 from src.schemas import AuditResult, ExtractedInvoice, LineItem, PurchaseOrder
-from src.state import ExtractedInvoiceDict, new_invoice_state
+from src.state import ExtractedInvoiceDict, InvoiceState, new_invoice_state
 
 
 class FakeExtractor:
@@ -39,15 +52,14 @@ class FakeExtractor:
 class FakeAuditor:
     def __init__(self, result: AuditResult) -> None:
         self.result = result
-        self.calls: list[tuple[ExtractedInvoiceDict, PurchaseOrder | None, list[str]]] = []
+        self.calls: list[tuple[ExtractedInvoiceDict, list[str]]] = []
 
     def audit(
         self,
         invoice: ExtractedInvoiceDict,
-        po_record: PurchaseOrder | None,
         clauses: list[str],
     ) -> AuditResult:
-        self.calls.append((invoice, po_record, clauses))
+        self.calls.append((invoice, clauses))
         return self.result
 
 
@@ -111,6 +123,143 @@ def make_fake_graph_deps(
     return deps, lock
 
 
+def make_valid_state() -> InvoiceState:
+    return {
+        "thread_id": "t-1",
+        "run_id": "r-1",
+        "raw_invoice_text": "sample",
+        "extracted_data": {
+            "vendor_id": "VEND-101",
+            "po_number": "PO-9002",
+            "line_items": [{"description": "Cloud Server Racks", "quantity": 10, "unit_price": 350.0}],
+            "total": 3500.0,
+        },
+        "po_record": {
+            "po_number": "PO-9002",
+            "vendor_id": "VEND-101",
+            "max_amount": 8000.0,
+            "status": "OPEN",
+        },
+        "audit_result": {"contract_compliant": True, "discrepancies": []},
+        "risk_result": {"risk_score": 12, "flags": []},
+    }
+
+
+class TestRules(unittest.TestCase):
+    def setUp(self):
+        self.ctx = ValidationContext(
+            auto_approve_max_risk_score=20,
+            auto_approve_max_total=10000.0,
+            line_item_sum_tolerance=0.01,
+        )
+
+    def test_po_present(self):
+        rule = PoPresent()
+        self.assertTrue(rule.evaluate(make_valid_state(), self.ctx).passed)
+        state = make_valid_state()
+        state["extracted_data"]["po_number"] = None
+        res = rule.evaluate(state, self.ctx)
+        self.assertFalse(res.passed)
+        self.assertIn("PO number missing", res.reason)
+
+    def test_po_exists_and_open(self):
+        rule = PoExistsAndOpen()
+        self.assertTrue(rule.evaluate(make_valid_state(), self.ctx).passed)
+
+        missing = make_valid_state()
+        missing["po_record"] = None
+        res_missing = rule.evaluate(missing, self.ctx)
+        self.assertFalse(res_missing.passed)
+        self.assertIn("not found", res_missing.reason)
+
+        closed = make_valid_state()
+        closed["po_record"]["status"] = "CLOSED"
+        res_closed = rule.evaluate(closed, self.ctx)
+        self.assertFalse(res_closed.passed)
+        self.assertIn("not OPEN", res_closed.reason)
+
+    def test_po_vendor_matches_invoice(self):
+        rule = PoVendorMatchesInvoice()
+        self.assertTrue(rule.evaluate(make_valid_state(), self.ctx).passed)
+
+        mismatch = make_valid_state()
+        mismatch["extracted_data"]["vendor_id"] = "VEND-999"
+        res = rule.evaluate(mismatch, self.ctx)
+        self.assertFalse(res.passed)
+        self.assertIn("Vendor mismatch", res.reason)
+
+    def test_total_within_po_max_amount(self):
+        rule = TotalWithinPoMaxAmount()
+        self.assertTrue(rule.evaluate(make_valid_state(), self.ctx).passed)
+
+        over = make_valid_state()
+        over["extracted_data"]["total"] = 8500.0
+        res = rule.evaluate(over, self.ctx)
+        self.assertFalse(res.passed)
+        self.assertIn("exceeds PO", res.reason)
+
+    def test_line_items_sum_to_total(self):
+        rule = LineItemsSumToTotal()
+        self.assertTrue(rule.evaluate(make_valid_state(), self.ctx).passed)
+
+        within_tolerance = make_valid_state()
+        within_tolerance["extracted_data"]["total"] = 3500.005
+        self.assertTrue(rule.evaluate(within_tolerance, self.ctx).passed)
+
+        mismatch = make_valid_state()
+        mismatch["extracted_data"]["total"] = 4000.0
+        res = rule.evaluate(mismatch, self.ctx)
+        self.assertFalse(res.passed)
+        self.assertIn("does not match invoice total", res.reason)
+
+    def test_total_below_auto_approve_limit(self):
+        rule = TotalBelowAutoApproveLimit()
+        self.assertTrue(rule.evaluate(make_valid_state(), self.ctx).passed)
+
+        high = make_valid_state()
+        high["extracted_data"]["total"] = 10000.0
+        res = rule.evaluate(high, self.ctx)
+        self.assertFalse(res.passed)
+        self.assertIn("auto-approve limit", res.reason)
+
+    def test_contract_compliant(self):
+        rule = ContractCompliant()
+        self.assertTrue(rule.evaluate(make_valid_state(), self.ctx).passed)
+
+        bad = make_valid_state()
+        bad["audit_result"] = {"contract_compliant": False, "discrepancies": ["Cap exceeded"]}
+        res = rule.evaluate(bad, self.ctx)
+        self.assertFalse(res.passed)
+        self.assertEqual(res.reason, "Cap exceeded")
+
+    def test_risk_below_threshold(self):
+        rule = RiskBelowThreshold()
+        self.assertTrue(rule.evaluate(make_valid_state(), self.ctx).passed)
+
+        risky = make_valid_state()
+        risky["risk_result"] = {"risk_score": 25, "flags": ["high_velocity"]}
+        res = rule.evaluate(risky, self.ctx)
+        self.assertFalse(res.passed)
+        self.assertIn("Risk score (25)", res.reason)
+
+    def test_custom_rule_extensibility(self):
+        class BlockedVendorRule:
+            name = "blocked_vendor"
+
+            def evaluate(self, state: InvoiceState, ctx: ValidationContext) -> RuleResult:
+                if (state.get("extracted_data") or {}).get("vendor_id") == "VEND-101":
+                    return RuleResult(False, "Vendor VEND-101 is temporarily on hold")
+                return RuleResult(True)
+
+        out = validate_node(
+            make_valid_state(),
+            rules=(*DEFAULT_RULES, BlockedVendorRule()),
+            ctx=self.ctx,
+        )
+        self.assertEqual(out["status"], WorkflowStatus.ESCALATE)
+        self.assertEqual(out["validation_errors"], ["Vendor VEND-101 is temporarily on hold"])
+
+
 class TestPrompts(unittest.TestCase):
     def test_extraction_messages_add_retry_hint_only_after_first_attempt(self):
         first = build_extraction_messages("raw invoice", attempt=1)
@@ -148,21 +297,32 @@ class TestNodesAndGraph(unittest.TestCase):
     def test_validate_node_handles_missing_extracted_data(self):
         out = validate_node(
             {"run_id": "r1", "extracted_data": None, "audit_result": None},
-            max_risk_score=20,
-            max_total=10000.0,
+            ctx=ValidationContext(auto_approve_max_risk_score=20, auto_approve_max_total=10000.0),
         )
         self.assertEqual(out["status"], WorkflowStatus.ESCALATE)
+        self.assertEqual(len(out["validation_errors"]), 1)
 
     def test_validate_node_approves_valid_invoice(self):
-        state = {
-            "thread_id": "t-2",
-            "run_id": "r2",
-            "extracted_data": {"po_number": "PO-1", "total": 3500.0},
-            "audit_result": {"contract_compliant": True, "discrepancies": []},
-            "risk_result": {"risk_score": 12, "flags": []},
-        }
-        out = validate_node(state, max_risk_score=20, max_total=10000.0)
+        out = validate_node(
+            make_valid_state(),
+            ctx=ValidationContext(auto_approve_max_risk_score=20, auto_approve_max_total=10000.0),
+        )
         self.assertEqual(out["status"], WorkflowStatus.APPROVED)
+        self.assertEqual(out["validation_errors"], [])
+
+    def test_validate_node_collects_all_failure_reasons(self):
+        state = make_valid_state()
+        state["extracted_data"]["vendor_id"] = "VEND-OTHER"
+        state["extracted_data"]["total"] = 9000.0  # exceeds PO max 8000 AND disagrees with line items 3500
+        state["audit_result"] = {"contract_compliant": False, "discrepancies": ["Unauthorized rush fee"]}
+
+        out = validate_node(state)
+        self.assertEqual(out["status"], WorkflowStatus.ESCALATE)
+        self.assertEqual(len(out["validation_errors"]), 4)
+        self.assertIn("Vendor mismatch", out["escalation_reason"])
+        self.assertIn("exceeds PO", out["escalation_reason"])
+        self.assertIn("does not match invoice total", out["escalation_reason"])
+        self.assertIn("Unauthorized rush fee", out["escalation_reason"])
 
     def test_pay_node_blocks_duplicate(self):
         lock = FakePaymentLock(allow=False)
@@ -183,7 +343,29 @@ class TestNodesAndGraph(unittest.TestCase):
         self.assertNotEqual(initial["run_id"], initial["thread_id"])
         result = graph.invoke(initial, config=config)
         self.assertEqual(result["status"], WorkflowStatus.PAID)
+        self.assertEqual(result["po_record"]["po_number"], "PO-9002")
         self.assertIn("t-auto", lock.locked_keys)
+
+    def test_graph_escalates_on_deterministic_po_overrun_even_when_contract_compliant(self):
+        deps, _ = make_fake_graph_deps(
+            po=PurchaseOrder(po_number="PO-8841", vendor_id="VEND-101", max_amount=4000.0, status="OPEN"),
+            extracted=ExtractedInvoice(
+                vendor_id="VEND-101",
+                po_number="PO-8841",
+                line_items=[LineItem(description="Racks", quantity=10, unit_price=450.0)],
+                total=4500.0,
+            ),
+            audit=AuditResult(contract_compliant=True, discrepancies=[]),
+        )
+        graph = build_graph(deps, checkpointer=MemorySaver())
+        config = {"configurable": {"thread_id": "t-overrun"}}
+        graph.invoke(new_invoice_state("t-overrun", "Invoice exceeding PO max"), config=config)
+
+        snap = graph.get_state(config)
+        self.assertTrue(bool(snap.next))
+        discrepancies = snap.tasks[0].interrupts[0].value["discrepancies"]
+        self.assertEqual(len(discrepancies), 1)
+        self.assertIn("exceeds PO 'PO-8841'", discrepancies[0])
 
     def test_graph_escalate_interrupt_and_resume(self):
         deps, lock = make_fake_graph_deps(

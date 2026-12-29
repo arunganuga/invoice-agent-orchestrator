@@ -17,6 +17,13 @@ class ExtractedInvoiceDict(TypedDict):
     total: float
 
 
+class PurchaseOrderDict(TypedDict):
+    po_number: str
+    vendor_id: str
+    max_amount: float
+    status: str
+
+
 class AuditResultDict(TypedDict):
     contract_compliant: bool
     discrepancies: list[str]
@@ -32,10 +39,12 @@ class InvoiceState(TypedDict, total=False):
     run_id: Required[str]
     raw_invoice_text: Required[str]
     extracted_data: ExtractedInvoiceDict | None
+    po_record: PurchaseOrderDict | None
     audit_result: AuditResultDict | None
     risk_result: RiskResultDict | None
     status: WorkflowStatus | str
     escalation_reason: str | None
+    validation_errors: list[str]
     retry_count: int
 
 
@@ -50,9 +59,11 @@ def new_invoice_state(
         "run_id": run_id or str(uuid.uuid4()),
         "raw_invoice_text": raw_invoice_text,
         "extracted_data": None,
+        "po_record": None,
         "audit_result": None,
         "risk_result": None,
         "status": WorkflowStatus.NEW.value,
         "escalation_reason": None,
+        "validation_errors": [],
         "retry_count": 0,
     }

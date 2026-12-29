@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import partial
 
@@ -19,6 +20,7 @@ from src.ports import (
     PaymentLock,
     PurchaseOrderRepository,
 )
+from src.rules import DEFAULT_RULES, Rule, ValidationContext
 from src.state import InvoiceState
 
 
@@ -33,6 +35,7 @@ class GraphDeps:
     max_extraction_retries: int = 2
     auto_approve_max_risk_score: int = 20
     auto_approve_max_total: float = 10000.0
+    validation_rules: Sequence[Rule] = DEFAULT_RULES
 
 
 def route_after_extract(state: InvoiceState, max_retries: int = 2) -> str | list[str]:
@@ -71,12 +74,16 @@ def build_graph(deps: GraphDeps, checkpointer=None):
         ),
     )
     builder.add_node("risk", risk_node)
+    validation_ctx = ValidationContext(
+        auto_approve_max_risk_score=deps.auto_approve_max_risk_score,
+        auto_approve_max_total=deps.auto_approve_max_total,
+    )
     builder.add_node(
         "validate",
         partial(
             validate_node,
-            max_risk_score=deps.auto_approve_max_risk_score,
-            max_total=deps.auto_approve_max_total,
+            rules=deps.validation_rules,
+            ctx=validation_ctx,
         ),
     )
     builder.add_node("pay", partial(pay_node, payment_lock=deps.payment_lock))

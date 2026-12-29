@@ -21,6 +21,6 @@ class PurchaseOrder(BaseModel):
 
 class AuditResult(BaseModel):
     contract_compliant: bool = Field(
-        description="True if all line items comply with the PO and contract clauses, False otherwise"
+        description="True if all line items comply with the vendor contract clauses, False otherwise"
     )
     discrepancies: List[str] = Field(description="List of specific contract violations or pricing discrepancies found")
