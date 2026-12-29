@@ -127,7 +127,7 @@ sequenceDiagram
 
     UI->>API: GET /threads/{id}
     API-->>UI: 200 OK (status: PAID, full state)
-    Note over UI: Polling stops; final PAID state displayed
+    Note over UI: Polling stops and final PAID state is displayed
 ```
 
 ### 2. Escalation & Human-in-the-Loop Resume
@@ -149,7 +149,7 @@ sequenceDiagram
     UI->>API: GET /threads/{id} (poll)
     API->>PG: Read thread + checkpoint interrupt payload
     API-->>UI: status: AWAITING_REVIEW, interrupt: {vendor_id, total, discrepancies}
-    Note over UI: Polling pauses; displays Human Review banner
+    Note over UI: Polling pauses and displays Human Review banner
 
     Reviewer->>UI: Click "Approve & Pay" (or "Reject Invoice")
     UI->>API: POST /threads/{id}/resume {"decision": "approve"}
