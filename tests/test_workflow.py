@@ -1,3 +1,5 @@
+from collections.abc import Collection
+from datetime import datetime, timezone
 import os
 import unittest
 from unittest.mock import MagicMock, patch
@@ -12,7 +14,12 @@ from langgraph.types import Command
 import api
 from src.config import Settings, load_settings
 from src.container import AppContainer
-from src.domain import Decision, WorkflowStatus
+from src.domain import (
+    Decision,
+    InvalidTransitionError,
+    ThreadNotFoundError,
+    WorkflowStatus,
+)
 from src.graph import (
     GraphDeps,
     build_graph,
@@ -22,6 +29,7 @@ from src.graph import (
 )
 from src.nodes import pay_node, validate_node
 from src.prompts import EXTRACTION_RETRY_HINT, build_extraction_messages
+from src.repositories.threads import ThreadRecord
 from src.rules import (
     ContractCompliant,
     DEFAULT_RULES,
@@ -36,6 +44,7 @@ from src.rules import (
     ValidationContext,
 )
 from src.schemas import AuditResult, ExtractedInvoice, LineItem, PurchaseOrder
+from src.services import WorkflowService
 from src.state import ExtractedInvoiceDict, InvoiceState, new_invoice_state
 
 
@@ -89,6 +98,66 @@ class FakePaymentLock:
             return False
         self.locked_keys.add(idempotency_key)
         return True
+
+
+class FakeThreadRepository:
+    def __init__(self) -> None:
+        self._threads: dict[str, ThreadRecord] = {}
+        self.events: list[str] = []
+
+    def create(
+        self,
+        thread_id: str,
+        title: str,
+        status: WorkflowStatus = WorkflowStatus.NEW,
+    ) -> ThreadRecord:
+        now = datetime.now(timezone.utc)
+        rec = ThreadRecord(
+            thread_id=thread_id,
+            title=title,
+            status=status.value,
+            created_at=now,
+            updated_at=now,
+        )
+        self._threads[thread_id] = rec
+        return rec
+
+    def get(self, thread_id: str) -> ThreadRecord | None:
+        return self._threads.get(thread_id)
+
+    def list_all(self) -> list[ThreadRecord]:
+        return sorted(self._threads.values(), key=lambda r: r.created_at, reverse=True)
+
+    def update_status(self, thread_id: str, status: str) -> None:
+        rec = self._threads[thread_id]
+        self._threads[thread_id] = ThreadRecord(
+            thread_id=rec.thread_id,
+            title=rec.title,
+            status=str(status),
+            created_at=rec.created_at,
+            updated_at=datetime.now(timezone.utc),
+        )
+
+    def delete(self, thread_id: str) -> bool:
+        self.events.append(f"repo.delete:{thread_id}")
+        return self._threads.pop(thread_id, None) is not None
+
+    def lock_for_transition(
+        self,
+        thread_id: str,
+        *,
+        allowed_statuses: Collection[str],
+        next_status: str,
+    ) -> ThreadRecord:
+        rec = self._threads.get(thread_id)
+        if rec is None:
+            raise ThreadNotFoundError(thread_id)
+        if rec.status not in {str(s) for s in allowed_statuses}:
+            raise InvalidTransitionError(
+                f"Cannot transition thread '{thread_id}' from '{rec.status}' to '{next_status}'"
+            )
+        self.update_status(thread_id, next_status)
+        return self._threads[thread_id]
 
 
 def make_fake_graph_deps(
@@ -388,11 +457,21 @@ class TestNodesAndGraph(unittest.TestCase):
 
 class TestApiEndpoints(unittest.TestCase):
     def setUp(self):
-        settings = Settings(database_url="postgresql://user:pass@localhost:5432/test")
+        self.settings = Settings(database_url="postgresql://user:pass@localhost:5432/test")
         deps, _ = make_fake_graph_deps()
+        self.checkpointer = MemorySaver()
+        self.graph_app = build_graph(deps, checkpointer=self.checkpointer)
+        self.thread_repo = FakeThreadRepository()
+        self.service = WorkflowService(
+            thread_repo=self.thread_repo,
+            graph_app=self.graph_app,
+            checkpointer=self.checkpointer,
+            thread_id_bytes=self.settings.thread_id_bytes,
+            max_invoice_chars=self.settings.max_invoice_chars,
+        )
 
         cursor = MagicMock()
-        cursor.fetchone.return_value = None
+        cursor.fetchone.return_value = {"ok": 1}
         conn = MagicMock()
         conn.cursor.return_value.__enter__.return_value = cursor
         db_pool = MagicMock()
@@ -402,14 +481,16 @@ class TestApiEndpoints(unittest.TestCase):
         redis_client.ping.return_value = True
 
         self.container = AppContainer(
-            settings=settings,
+            settings=self.settings,
             db_pool=db_pool,
             redis=redis_client,
+            checkpointer=self.checkpointer,
             graph_deps=deps,
+            graph_app=self.graph_app,
+            thread_repo=self.thread_repo,
+            workflow_service=self.service,
         )
         api.app.dependency_overrides[api.get_container] = lambda: self.container
-        api.app.dependency_overrides[api.get_checkpointer] = lambda: MagicMock()
-        api.app.dependency_overrides[api.get_graph] = lambda: MagicMock()
         self.client = TestClient(api.app, raise_server_exceptions=False)
 
     def tearDown(self):
@@ -421,7 +502,6 @@ class TestApiEndpoints(unittest.TestCase):
         self.assertEqual(r.json(), {"status": "ok"})
 
     def test_ready_ok(self):
-        self.container.db_pool.connection.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value.fetchone.return_value = (1,)
         r = self.client.get("/ready")
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json()["status"], "ready")
@@ -435,9 +515,55 @@ class TestApiEndpoints(unittest.TestCase):
         self.assertEqual(r.status_code, 422)
 
     def test_run_exceeding_max_invoice_chars_returns_422(self):
-        self.container.settings.max_invoice_chars = 10
-        r = self.client.post("/threads/t-1/run", json={"raw_invoice_text": "x" * 11})
+        self.service._max_invoice_chars = 10
+        created = self.client.post("/threads", json={"title": "Test"}).json()
+        r = self.client.post(f"/threads/{created['thread_id']}/run", json={"raw_invoice_text": "x" * 11})
         self.assertEqual(r.status_code, 422)
+
+    def test_duplicate_run_returns_409(self):
+        created = self.client.post("/threads", json={"title": "Auto Pay"}).json()
+        tid = created["thread_id"]
+
+        first = self.client.post(f"/threads/{tid}/run", json={"raw_invoice_text": "valid invoice"})
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.json()["status"], WorkflowStatus.PAID)
+
+        second = self.client.post(f"/threads/{tid}/run", json={"raw_invoice_text": "valid invoice"})
+        self.assertEqual(second.status_code, 409)
+
+    def test_resume_on_non_waiting_thread_returns_409(self):
+        created = self.client.post("/threads", json={"title": "Fresh"}).json()
+        r = self.client.post(f"/threads/{created['thread_id']}/resume", json={"decision": "approve"})
+        self.assertEqual(r.status_code, 409)
+
+    def test_delete_thread_deletes_checkpoint_before_row(self):
+        created = self.client.post("/threads", json={"title": "To Delete"}).json()
+        tid = created["thread_id"]
+        orig_delete = self.checkpointer.delete_thread
+
+        def tracked_delete(thread_id: str):
+            self.thread_repo.events.append(f"checkpoint.delete:{thread_id}")
+            orig_delete(thread_id)
+
+        self.checkpointer.delete_thread = tracked_delete
+        r = self.client.delete(f"/threads/{tid}")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(
+            self.thread_repo.events,
+            [f"checkpoint.delete:{tid}", f"repo.delete:{tid}"],
+        )
+
+    def test_snapshot_reconciles_stale_db_status_from_checkpoint(self):
+        created = self.client.post("/threads", json={"title": "Reconcile"}).json()
+        tid = created["thread_id"]
+        self.client.post(f"/threads/{tid}/run", json={"raw_invoice_text": "valid invoice"})
+        # Simulate stale DB status after crash between checkpoint write and DB update
+        self.thread_repo.update_status(tid, WorkflowStatus.NEW.value)
+
+        snap = self.client.get(f"/threads/{tid}")
+        self.assertEqual(snap.status_code, 200)
+        self.assertEqual(snap.json()["status"], WorkflowStatus.PAID)
+        self.assertEqual(self.thread_repo.get(tid).status, WorkflowStatus.PAID)
 
 
 class TestSettings(unittest.TestCase):

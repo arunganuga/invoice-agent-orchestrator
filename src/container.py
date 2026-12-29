@@ -1,10 +1,12 @@
 from contextlib import contextmanager
 from dataclasses import dataclass
 import logging
-from typing import Iterator
+from typing import Any, Iterator
 
 from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
+from langgraph.checkpoint.postgres import PostgresSaver
 from pinecone import Pinecone
+from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 import redis
 
@@ -17,7 +19,9 @@ from src.adapters import (
     resolve_pinecone_index_host,
 )
 from src.config import Settings, load_settings
-from src.graph import GraphDeps
+from src.graph import GraphDeps, build_graph
+from src.repositories import PostgresThreadRepository, ThreadRepository
+from src.services import WorkflowService
 
 logger = logging.getLogger(__name__)
 
@@ -27,12 +31,16 @@ class AppContainer:
     settings: Settings
     db_pool: ConnectionPool
     redis: redis.Redis
+    checkpointer: PostgresSaver
     graph_deps: GraphDeps
+    graph_app: Any
+    thread_repo: ThreadRepository
+    workflow_service: WorkflowService
 
 
 @contextmanager
 def create_container(settings: Settings | None = None) -> Iterator[AppContainer]:
-    """Composition root: builds concrete adapters from Settings and manages client lifecycles."""
+    """Composition root: builds pooled clients, checkpointer, adapters, and services."""
     cfg = settings or load_settings()
 
     logger.info("Initializing Postgres connection pool...")
@@ -40,8 +48,17 @@ def create_container(settings: Settings | None = None) -> Iterator[AppContainer]
         cfg.database_url,
         min_size=cfg.db_pool_min_size,
         max_size=cfg.db_pool_max_size,
+        kwargs={
+            "autocommit": True,
+            "prepare_threshold": 0,
+            "row_factory": dict_row,
+        },
     ) as db_pool:
         db_pool.wait()
+
+        logger.info("Initializing pooled LangGraph PostgresSaver...")
+        checkpointer = PostgresSaver(conn=db_pool)
+        checkpointer.setup()
 
         logger.info("Initializing Redis client...")
         redis_client = redis.from_url(
@@ -75,12 +92,25 @@ def create_container(settings: Settings | None = None) -> Iterator[AppContainer]
                 auto_approve_max_risk_score=cfg.auto_approve_max_risk_score,
                 auto_approve_max_total=cfg.auto_approve_max_total,
             )
+            graph_app = build_graph(deps=graph_deps, checkpointer=checkpointer)
+            thread_repo = PostgresThreadRepository(db_pool)
+            workflow_service = WorkflowService(
+                thread_repo=thread_repo,
+                graph_app=graph_app,
+                checkpointer=checkpointer,
+                thread_id_bytes=cfg.thread_id_bytes,
+                max_invoice_chars=cfg.max_invoice_chars,
+            )
 
             yield AppContainer(
                 settings=cfg,
                 db_pool=db_pool,
                 redis=redis_client,
+                checkpointer=checkpointer,
                 graph_deps=graph_deps,
+                graph_app=graph_app,
+                thread_repo=thread_repo,
+                workflow_service=workflow_service,
             )
         finally:
             logger.info("Closing Redis client...")

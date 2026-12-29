@@ -24,8 +24,8 @@ class PostgresPurchaseOrderRepository:
                 if not row:
                     return None
                 return PurchaseOrder(
-                    po_number=row[0],
-                    vendor_id=row[1],
-                    max_amount=float(row[2]),
-                    status=row[3],
+                    po_number=row["po_number"],
+                    vendor_id=row["vendor_id"],
+                    max_amount=float(row["max_amount"]),
+                    status=row["status"],
                 )

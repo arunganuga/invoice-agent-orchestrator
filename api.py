@@ -1,6 +1,5 @@
 from contextlib import asynccontextmanager
 import logging
-import secrets
 
 from dotenv import load_dotenv
 
@@ -8,17 +7,13 @@ load_dotenv()
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from langfuse import get_client, propagate_attributes
-from langfuse.langchain import CallbackHandler
-from langgraph.checkpoint.postgres import PostgresSaver
-from langgraph.types import Command
+from langfuse import get_client
 from pydantic import BaseModel, Field, field_validator
 
 from src.config import configure_logging, load_settings
 from src.container import AppContainer, create_container
-from src.domain import Decision, WorkflowStatus
-from src.graph import build_graph
-from src.state import new_invoice_state
+from src.domain import Decision, InvalidTransitionError, ThreadNotFoundError
+from src.services import WorkflowService
 
 logger = logging.getLogger(__name__)
 settings = load_settings()
@@ -29,32 +24,13 @@ async def lifespan(app: FastAPI):
     configure_logging(settings.log_level)
 
     with create_container(settings) as container:
-        with container.db_pool.connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """CREATE TABLE IF NOT EXISTS workflow_threads (
-                        thread_id VARCHAR(50) PRIMARY KEY,
-                        title TEXT NOT NULL,
-                        status TEXT NOT NULL DEFAULT 'NEW',
-                        created_at TIMESTAMP DEFAULT NOW()
-                    );"""
-                )
-            conn.commit()
-
-        with PostgresSaver.from_conn_string(settings.database_url) as checkpointer:
-            checkpointer.setup()
-            app.state.container = container
-            app.state.checkpointer = checkpointer
-            app.state.graph_app = build_graph(
-                deps=container.graph_deps,
-                checkpointer=checkpointer,
-            )
-            logger.info("Invoice Agent Orchestrator API started.")
-            try:
-                yield
-            finally:
-                logger.info("Shutting down API and flushing Langfuse...")
-                get_client().flush()
+        app.state.container = container
+        logger.info("Invoice Agent Orchestrator API started.")
+        try:
+            yield
+        finally:
+            logger.info("Shutting down API and flushing Langfuse...")
+            get_client().flush()
 
 
 app = FastAPI(title="Invoice Agent Orchestrator", lifespan=lifespan)
@@ -72,12 +48,10 @@ def get_container(request: Request) -> AppContainer:
     return request.app.state.container
 
 
-def get_checkpointer(request: Request) -> PostgresSaver:
-    return request.app.state.checkpointer
-
-
-def get_graph(request: Request):
-    return request.app.state.graph_app
+def get_workflow_service(
+    container: AppContainer = Depends(get_container),
+) -> WorkflowService:
+    return container.workflow_service
 
 
 class CreateThreadReq(BaseModel):
@@ -99,46 +73,6 @@ class ResumeReq(BaseModel):
         return value
 
 
-def _ensure_thread_exists(container: AppContainer, thread_id: str) -> None:
-    with container.db_pool.connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT 1 FROM workflow_threads WHERE thread_id=%s", (thread_id,))
-            if cur.fetchone() is None:
-                raise HTTPException(status_code=404, detail=f"Thread '{thread_id}' not found")
-
-
-def _update_thread_status(container: AppContainer, thread_id: str, status: str) -> None:
-    with container.db_pool.connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "UPDATE workflow_threads SET status=%s WHERE thread_id=%s",
-                (status, thread_id),
-            )
-        conn.commit()
-
-
-def _get_thread_snapshot(graph_app, thread_id: str) -> dict:
-    config = {"configurable": {"thread_id": thread_id}}
-    snapshot = graph_app.get_state(config)
-    interrupt_data = None
-
-    if snapshot.next and snapshot.tasks and snapshot.tasks[0].interrupts:
-        interrupt_data = snapshot.tasks[0].interrupts[0].value
-
-    values = snapshot.values or {}
-    status = (
-        WorkflowStatus.AWAITING_REVIEW.value
-        if interrupt_data
-        else values.get("status", WorkflowStatus.NEW.value)
-    )
-    return {
-        "thread_id": thread_id,
-        "status": status,
-        "state": values,
-        "interrupt": interrupt_data,
-    }
-
-
 @app.get("/health")
 def health():
     return {"status": "ok"}
@@ -150,8 +84,9 @@ def ready(container: AppContainer = Depends(get_container)):
     try:
         with container.db_pool.connection() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT 1")
-                checks["postgres"] = cur.fetchone() == (1,)
+                cur.execute("SELECT 1 AS ok")
+                row = cur.fetchone()
+                checks["postgres"] = bool(row and row["ok"] == 1)
     except Exception:
         logger.exception("Postgres readiness check failed")
 
@@ -167,122 +102,71 @@ def ready(container: AppContainer = Depends(get_container)):
 
 
 @app.get("/threads")
-def list_threads(container: AppContainer = Depends(get_container)):
-    with container.db_pool.connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT thread_id, title, status, created_at "
-                "FROM workflow_threads ORDER BY created_at DESC"
-            )
-            return [
-                {
-                    "thread_id": thread_id,
-                    "title": title,
-                    "status": status,
-                    "created_at": created_at.isoformat(),
-                }
-                for (thread_id, title, status, created_at) in cur.fetchall()
-            ]
+def list_threads(service: WorkflowService = Depends(get_workflow_service)):
+    return service.list_threads()
 
 
 @app.post("/threads")
-def create_thread(req: CreateThreadReq, container: AppContainer = Depends(get_container)):
-    thread_id = f"thread-{secrets.token_hex(container.settings.thread_id_bytes)}"
-    with container.db_pool.connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO workflow_threads(thread_id, title, status) VALUES(%s, %s, %s)",
-                (thread_id, req.title, WorkflowStatus.NEW.value),
-            )
-        conn.commit()
-
-    return {"thread_id": thread_id, "title": req.title, "status": WorkflowStatus.NEW.value}
+def create_thread(
+    req: CreateThreadReq,
+    service: WorkflowService = Depends(get_workflow_service),
+):
+    return service.create_thread(req.title)
 
 
 @app.delete("/threads/{thread_id}")
 def delete_thread(
     thread_id: str,
-    container: AppContainer = Depends(get_container),
-    checkpointer: PostgresSaver = Depends(get_checkpointer),
+    service: WorkflowService = Depends(get_workflow_service),
 ):
-    _ensure_thread_exists(container, thread_id)
-    with container.db_pool.connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute("DELETE FROM workflow_threads WHERE thread_id=%s", (thread_id,))
-        conn.commit()
-
-    checkpointer.delete_thread(thread_id)
-    return {"message": "Thread deleted", "thread_id": thread_id, "deleted": thread_id}
+    try:
+        return service.delete_thread(thread_id)
+    except ThreadNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @app.get("/threads/{thread_id}")
 def get_thread(
     thread_id: str,
-    container: AppContainer = Depends(get_container),
-    graph_app=Depends(get_graph),
+    service: WorkflowService = Depends(get_workflow_service),
 ) -> dict:
-    _ensure_thread_exists(container, thread_id)
-    return _get_thread_snapshot(graph_app, thread_id)
+    try:
+        return service.get_snapshot(thread_id)
+    except ThreadNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @app.post("/threads/{thread_id}/run")
 def run_thread(
     thread_id: str,
     req: RunInvoiceReq,
-    container: AppContainer = Depends(get_container),
-    graph_app=Depends(get_graph),
+    service: WorkflowService = Depends(get_workflow_service),
 ):
-    if len(req.raw_invoice_text) > container.settings.max_invoice_chars:
-        raise HTTPException(
-            status_code=422,
-            detail=f"raw_invoice_text exceeds max length of {container.settings.max_invoice_chars} characters",
-        )
-    _ensure_thread_exists(container, thread_id)
-    langfuse_handler = CallbackHandler()
-    config = {
-        "configurable": {"thread_id": thread_id},
-        "callbacks": [langfuse_handler],
-    }
-
-    initial_state = new_invoice_state(thread_id=thread_id, raw_invoice_text=req.raw_invoice_text)
     try:
-        with propagate_attributes(session_id=thread_id, tags=["invoice-pipeline", "run"]):
-            graph_app.invoke(initial_state, config=config)
+        return service.run_thread(thread_id, req.raw_invoice_text)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ThreadNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except InvalidTransitionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("Workflow execution failed for thread_id=%s", thread_id)
         raise HTTPException(status_code=500, detail="Workflow execution failed") from exc
-
-    result = _get_thread_snapshot(graph_app, thread_id)
-    _update_thread_status(container, thread_id, result["status"])
-    return result
 
 
 @app.post("/threads/{thread_id}/resume")
 def resume_thread(
     thread_id: str,
     req: ResumeReq,
-    container: AppContainer = Depends(get_container),
-    graph_app=Depends(get_graph),
+    service: WorkflowService = Depends(get_workflow_service),
 ):
-    _ensure_thread_exists(container, thread_id)
-
-    current = _get_thread_snapshot(graph_app, thread_id)
-    if current["interrupt"] is None:
-        raise HTTPException(status_code=409, detail="Thread is not awaiting human review")
-
-    langfuse_handler = CallbackHandler()
-    config = {
-        "configurable": {"thread_id": thread_id},
-        "callbacks": [langfuse_handler],
-    }
-
     try:
-        with propagate_attributes(session_id=thread_id, tags=["invoice-pipeline", "resume"]):
-            graph_app.invoke(Command(resume=req.decision.value), config=config)
+        return service.resume_thread(thread_id, req.decision)
+    except ThreadNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except InvalidTransitionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("Workflow resume failed for thread_id=%s", thread_id)
         raise HTTPException(status_code=500, detail="Workflow resume failed") from exc
-
-    result = _get_thread_snapshot(graph_app, thread_id)
-    _update_thread_status(container, thread_id, result["status"])
-    return result
