@@ -496,6 +496,29 @@ uv run python -m evals.run_eval \
 #### Sample Langfuse Experiment Results (`smoke-flash-lite`)
 ![Langfuse Experiment Results](docs/images/evals/langfuse-experiment-smoke.jpg)
 
+Sample terminal report from that 5-case smoke run (`gemini-3.5-flash-lite`, `stub` retrieval, `1 trial/case`, 23s, `$0.0004` total):
+
+```text
+=== Eval Report: smoke-flash-lite ===
+Cases: 5 | Trials/case: 1 | Total trials: 5
+Overall Pass Rate: 60.00% (95% Wilson CI: [23.07%, 88.24%])
+Confusion Matrix: TP_ESCALATE=0 | TN_AUTOPAY=3 | FP_ESCALATE=1 | FN_FALSE_AUTOPAY=0 | ERROR=1
+Safety & Quality: false_auto_pay_rate=0.00% | esc_precision=0.00% | esc_recall=100.00% | auto_pay_rate=60.00%
+Operational: parse_failure_rate=20.00% | p50=3.85s | p95=6.04s | cost=$0.0004 ($0.00008/trial)
+
+Metrics:
+  - contract_compliance_accuracy   mean=0.6000 pass=60.00% 95%CI=[23.07%, 88.24%] (n=5)
+  - extraction_exact_fields        mean=0.8000 pass=80.00% 95%CI=[37.55%, 96.38%] (n=5)
+  - final_outcome_match            mean=0.6000 pass=60.00% 95%CI=[23.07%, 88.24%] (n=5)
+  - retrieval_clause_recall        mean=0.8000 pass=80.00% 95%CI=[37.55%, 96.38%] (n=5)
+  - schema_parse_failure           mean=0.2000 pass=80.00% 95%CI=[37.55%, 96.38%] (n=5)
+```
+
+Key signals surfaced immediately by this smoke run:
+- **Zero false auto-pays (`FN_FALSE_AUTOPAY=0`)** across all 5 cases.
+- **Transient upstream error isolation (`dev-clean-02`):** a Gemini `503 UNAVAILABLE` spike was tracked under `schema_parse_failure` / `ERROR` rather than polluting model quality scores.
+- **Actionable prompt insight (`dev-clean-05`):** extraction (`1.0`) and retrieval (`1.0`) succeeded, but the auditor flagged a discounted unit price (`$320 < $350` standard price) as non-compliant (`FP_ESCALATE`) — highlighting a concrete improvement for `AUDIT_SYSTEM_PROMPT`.
+
 ---
 
 ## Testing
