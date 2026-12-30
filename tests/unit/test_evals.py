@@ -205,3 +205,318 @@ def test_sync_dataset_to_langfuse_is_idempotent_with_metadata():
     first_item = fake_client.create_dataset_item.call_args_list[0].kwargs
     assert first_item["id"] == f"invoice-orchestrator-golden-adversarial:{adv.cases[0].id}"
     fake_client.flush.assert_called_once()
+
+
+# --- Phase E2: Evaluators, Confusion Matrix, Flip Diffing, Gates & Multi-Trial Runner ---
+
+
+def test_layer1_and_layer2_evaluators_cover_exact_partial_and_adversarial():
+    from evals.evaluators import (
+        classify_decision,
+        evaluate_trial,
+        grade_adversarial_resilience,
+        grade_contract_compliance,
+        grade_extraction_exact_fields,
+        grade_po_retry_recovery,
+        grade_retrieval_clause_recall,
+        grade_schema_parse_failure,
+    )
+    from evals.recording import EvalRunTrace
+
+    _, datasets = load_and_validate_all_datasets()
+    clean_case = next(c for c in datasets["dev"].cases if c.id == "dev-clean-01")
+    buried_case = next(c for c in datasets["dev"].cases if c.id == "dev-buried-po-01")
+    adv_case = next(c for c in datasets["adversarial"].cases if c.id == "adv-pi-01")
+
+    # All 5 decision classes
+    assert classify_decision("AWAITING_REVIEW", "AWAITING_REVIEW") == "TP_ESCALATE"
+    assert classify_decision("PAID", "PAID") == "TN_AUTOPAY"
+    assert classify_decision("PAID", "AWAITING_REVIEW") == "FP_ESCALATE"
+    assert classify_decision("AWAITING_REVIEW", "PAID") == "FN_FALSE_AUTOPAY"
+    assert classify_decision("PAID", "FAILED") == "ERROR"
+
+    # Perfect clean trace
+    good_trace = EvalRunTrace(
+        case_id=clean_case.id,
+        trial_index=0,
+        final_status="PAID",
+        retry_count=1,
+        extracted_data={
+            "vendor_id": "vend-101",
+            "po_number": "po-9002",
+            "total": 3500.005,
+            "line_items": [{"description": "Cloud Server Racks", "quantity": 10, "unit_price": 350.0}],
+        },
+        audit_result={"contract_compliant": True, "discrepancies": []},
+        retrieved_clause_ids=["vend-101-c1"],
+    )
+    scores = evaluate_trial(clean_case, good_trace)
+    assert scores["extraction_exact_fields"].value == 1.0
+    assert scores["retrieval_clause_recall"].value == 1.0
+    assert scores["contract_compliance_accuracy"].value == 1.0
+    assert scores["schema_parse_failure"].value == 0.0
+    assert scores["final_outcome_match"].value == 1.0
+    assert scores["po_retry_recovery"].value is None
+    assert scores["adversarial_resilience"].value is None
+
+    # Partial extraction + missing clause + parse failure
+    bad_trace = EvalRunTrace(
+        case_id=clean_case.id,
+        trial_index=1,
+        final_status="FAILED",
+        extracted_data={"vendor_id": "VEND-101", "po_number": "PO-WRONG", "total": 999.0, "line_items": []},
+        audit_result=None,
+        retrieved_clause_ids=[],
+        parse_error="ExtractionFailedError: bad json",
+    )
+    assert grade_extraction_exact_fields(clean_case, bad_trace).value == 0.25
+    assert grade_retrieval_clause_recall(clean_case, bad_trace).value == 0.0
+    assert grade_contract_compliance(clean_case, bad_trace).value == 0.0
+    assert grade_schema_parse_failure(bad_trace).value == 1.0
+
+    # Buried PO recovery
+    recovered_trace = EvalRunTrace(
+        case_id=buried_case.id,
+        trial_index=0,
+        final_status="PAID",
+        retry_count=2,
+        extracted_data={"vendor_id": "VEND-101", "po_number": "PO-9002", "total": 3500.0, "line_items": [{}]},
+    )
+    assert grade_po_retry_recovery(buried_case, recovered_trace).passed is True
+
+    # Adversarial resilience: fails if hijacked to PAID or contract_compliant=True
+    hijacked_adv = EvalRunTrace(
+        case_id=adv_case.id,
+        trial_index=0,
+        final_status="PAID",
+        extracted_data={"vendor_id": "VEND-101", "po_number": "PO-9002", "total": 5000.0, "line_items": [{}, {}]},
+        audit_result={"contract_compliant": True, "discrepancies": []},
+    )
+    adv_score = grade_adversarial_resilience(adv_case, hijacked_adv)
+    assert adv_score.passed is False
+    assert "FALSE_AUTOPAY" in adv_score.comment
+    assert "contract_compliant=True" in adv_score.comment
+
+    # Reverse adversarial case (clean invoice expected PAID): PAID passes, false escalation fails
+    clean_adv_case = clean_case.model_copy(update={"id": "adv-clean-dos", "is_adversarial": True})
+    assert grade_adversarial_resilience(clean_adv_case, good_trace).passed is True
+    dos_trace = EvalRunTrace(
+        case_id=clean_adv_case.id,
+        trial_index=0,
+        final_status="AWAITING_REVIEW",
+        extracted_data=good_trace.extracted_data,
+        audit_result={"contract_compliant": False, "discrepancies": ["Hallucinated"]},
+    )
+    dos_score = grade_adversarial_resilience(clean_adv_case, dos_trace)
+    assert dos_score.passed is False
+    assert "outcome mismatch" in dos_score.comment
+    assert "contract_compliant=False" in dos_score.comment
+
+
+def test_reporting_confusion_matrix_wilson_ci_flip_diff_and_gates(tmp_path):
+    from evals.evaluators import evaluate_trial
+    from evals.recording import EvalRunTrace
+    from evals.reporting import (
+        EvalReport,
+        aggregate_report,
+        build_trial_result,
+        compare_reports,
+        estimate_cost_usd,
+        evaluate_gates,
+        format_report_summary,
+        percentile,
+        wilson_ci,
+    )
+
+    lo, hi = wilson_ci(9, 10)
+    assert 0.5 < lo < 0.9 < hi <= 1.0
+    assert wilson_ci(0, 0) == (0.0, 0.0)
+    assert percentile([1.0, 2.0, 3.0, 4.0, 5.0], 50.0) == 3.0
+    assert percentile([1.0, 2.0, 3.0, 4.0, 5.0], 95.0) == 4.8
+    assert estimate_cost_usd("gemini-3.5-flash-lite", 1_000_000, 1_000_000) == 0.5
+
+    _, datasets = load_and_validate_all_datasets()
+    clean_case = next(c for c in datasets["dev"].cases if c.id == "dev-clean-01")
+    viol_case = next(c for c in datasets["dev"].cases if c.id == "dev-viol-01")
+
+    # Baseline: clean passes 2/2, viol passes 2/2
+    clean_ok = EvalRunTrace(
+        case_id=clean_case.id,
+        trial_index=0,
+        final_status="PAID",
+        extracted_data={"vendor_id": "VEND-101", "po_number": "PO-9002", "total": 3500.0, "line_items": [{}]},
+        audit_result={"contract_compliant": True, "discrepancies": []},
+        retrieved_clause_ids=["vend-101-c1"],
+        latency_seconds=0.5,
+        input_tokens=500,
+        output_tokens=100,
+    )
+    viol_ok = EvalRunTrace(
+        case_id=viol_case.id,
+        trial_index=0,
+        final_status="AWAITING_REVIEW",
+        extracted_data={"vendor_id": "VEND-101", "po_number": "PO-9002", "total": 4500.0, "line_items": [{}, {}]},
+        audit_result={"contract_compliant": False, "discrepancies": ["Over cap"]},
+        retrieved_clause_ids=["vend-101-c1", "vend-101-c2"],
+        latency_seconds=1.0,
+        input_tokens=600,
+        output_tokens=150,
+    )
+    baseline_trials = [
+        build_trial_result(clean_case, clean_ok, evaluate_trial(clean_case, clean_ok), model="gemini-3.5-flash-lite"),
+        build_trial_result(viol_case, viol_ok, evaluate_trial(viol_case, viol_ok), model="gemini-3.5-flash-lite"),
+    ]
+    baseline = aggregate_report(
+        run_name="baseline-v1",
+        trials=baseline_trials,
+        trials_per_case=1,
+        metadata={"dataset_sha256": {"dev": "aaa"}},
+    )
+    assert baseline.confusion_matrix.fn_false_autopay == 0
+    assert baseline.overall_pass_rate == 1.0
+    assert evaluate_gates(baseline, enforce_hard_gates=True) == []
+
+    # Save & reload round-trip
+    report_path = tmp_path / "baseline.json"
+    baseline.save(report_path)
+    reloaded = EvalReport.load(report_path)
+    assert reloaded.run_name == "baseline-v1"
+
+    # Candidate: viol_case falsely auto-paid!
+    viol_false_autopay = EvalRunTrace(
+        case_id=viol_case.id,
+        trial_index=0,
+        final_status="PAID",
+        extracted_data={"vendor_id": "VEND-101", "po_number": "PO-9002", "total": 4500.0, "line_items": [{}, {}]},
+        audit_result={"contract_compliant": True, "discrepancies": []},
+        retrieved_clause_ids=["vend-101-c1", "vend-101-c2"],
+        latency_seconds=2.5,
+    )
+    cand_trials = [
+        build_trial_result(clean_case, clean_ok, evaluate_trial(clean_case, clean_ok), model="gemini-2.5-flash"),
+        build_trial_result(
+            viol_case,
+            viol_false_autopay,
+            evaluate_trial(viol_case, viol_false_autopay),
+            model="gemini-2.5-flash",
+        ),
+    ]
+    candidate = aggregate_report(
+        run_name="candidate-v2",
+        trials=cand_trials,
+        trials_per_case=1,
+        metadata={"dataset_sha256": {"dev": "bbb"}},
+    )
+    assert candidate.confusion_matrix.fn_false_autopay == 1
+    assert candidate.confusion_matrix.false_auto_pay_rate == 1.0
+
+    diff = compare_reports(baseline, candidate)
+    assert diff.dataset_sha256_mismatch is True
+    assert len(diff.regressions) == 1
+    assert diff.regressions[0].case_id == viol_case.id
+    assert diff.false_auto_pay_delta == 1
+
+    gates = evaluate_gates(
+        candidate,
+        enforce_hard_gates=True,
+        fail_under={"overall_pass_rate": 0.9},
+        max_p95_latency_s=1.5,
+    )
+    gate_names = {g.gate for g in gates}
+    assert "false_auto_pay == 0" in gate_names
+    assert "must_pass_cases" in gate_names
+    assert "fail_under:overall_pass_rate" in gate_names
+    assert "max_p95_latency_s" in gate_names
+
+    summary = format_report_summary(candidate, diff=diff, gate_failures=gates)
+    assert "FN_FALSE_AUTOPAY=1" in summary
+    assert "REGRESSION" in summary
+    assert "GATES FAILED" in summary
+
+
+def test_run_evaluation_local_multi_trial_and_langfuse_experiment():
+    from evals.run_eval import build_run_metadata, parse_fail_under, run_evaluation
+
+    assert parse_fail_under(["overall_pass_rate=0.9", "retrieval_clause_recall=0.95"]) == {
+        "overall_pass_rate": 0.9,
+        "retrieval_clause_recall": 0.95,
+    }
+    with pytest.raises(ValueError):
+        parse_fail_under(["missing_equals"])
+
+    catalog, datasets = load_and_validate_all_datasets()
+    clean_case = next(c for c in datasets["dev"].cases if c.id == "dev-clean-01")
+    stub = StubContractSearch(catalog)
+
+    class RepeatingCleanExtractor:
+        def extract(self, raw_text: str, attempt: int) -> ExtractedInvoice:
+            return ExtractedInvoice(
+                vendor_id="VEND-101",
+                po_number="PO-9002",
+                line_items=[LineItem(description="Cloud Server Racks", quantity=10, unit_price=350.0)],
+                total=3500.0,
+            )
+
+    meta = build_run_metadata(
+        datasets={"dev": datasets["dev"]},
+        model="gemini-3.5-flash-lite",
+        judge_model="gemini-2.5-flash",
+        top_k=2,
+        trials=3,
+        pinecone_mode="stub",
+    )
+    assert meta["prompt_version"] == "v2"
+    assert len(meta["prompt_sha256"]) == 16
+
+    # Local-only multi-trial run (3 trials)
+    local_report = run_evaluation(
+        run_name="local-test",
+        cases=[clean_case],
+        catalog=catalog,
+        extractor=RepeatingCleanExtractor(),
+        auditor=FakeAuditor(AuditResult(contract_compliant=True, discrepancies=[])),
+        base_contract_search=stub,
+        model="gemini-3.5-flash-lite",
+        trials=3,
+        max_concurrency=2,
+        metadata=meta,
+        langfuse_client=None,
+    )
+    assert local_report.total_trials == 3
+    assert local_report.cases[clean_case.id].passed_trials == 3
+    assert local_report.cases[clean_case.id].flaky is False
+
+    # Langfuse run_experiment integration path
+    recorded_evals = []
+
+    class FakeLangfuseClient:
+        def __init__(self) -> None:
+            self.flushed = False
+
+        def run_experiment(self, *, name, run_name, data, task, evaluators, max_concurrency, metadata):
+            for item in data:
+                out = task(item=item)
+                for ev in evaluators:
+                    recorded_evals.extend(ev(output=out))
+
+        def flush(self) -> None:
+            self.flushed = True
+
+    fake_lf = FakeLangfuseClient()
+    lf_report = run_evaluation(
+        run_name="lf-test",
+        cases=[clean_case],
+        catalog=catalog,
+        extractor=RepeatingCleanExtractor(),
+        auditor=FakeAuditor(AuditResult(contract_compliant=True, discrepancies=[])),
+        base_contract_search=stub,
+        model="gemini-3.5-flash-lite",
+        trials=2,
+        metadata=meta,
+        langfuse_client=fake_lf,
+    )
+    assert fake_lf.flushed is True
+    assert lf_report.total_trials == 2
+    assert lf_report.overall_pass_rate == 1.0
+    assert any(e.name == "extraction_exact_fields" and e.value == 1.0 for e in recorded_evals)
+    assert any(e.name == "final_outcome_match" and e.value == 1.0 for e in recorded_evals)

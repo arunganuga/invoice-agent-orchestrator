@@ -1,8 +1,12 @@
-from typing import Protocol
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Protocol
 
 from src.domain.enums import Decision
 from src.domain.schemas import AuditResult, ExtractedInvoice, PurchaseOrder
-from src.workflow.state import ExtractedInvoiceDict
+
+if TYPE_CHECKING:
+    from src.workflow.state import ExtractedInvoiceDict
 
 
 class InvoiceExtractor(Protocol):

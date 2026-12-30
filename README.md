@@ -467,6 +467,35 @@ uv run python -m evals.sync_dataset --split all
 #### Locked Held-Out Split (`invoice-orchestrator-golden-held-out`)
 ![Langfuse Held-Out Dataset](docs/images/evals/langfuse-dataset-held-out.jpg)
 
+### Multi-Trial Offline Experiment Runner
+
+Run multi-trial offline evaluations (`evals/run_eval.py`) with deterministic Layer 1 (extraction, clause-ID recall, contract compliance, parse failures) and Layer 2 (AP confusion matrix with `false_auto_pay == 0` hard gate, PO retry recovery, zero-tolerance adversarial resilience) evaluators, 95% Wilson CIs, latency/cost budgets, case-by-case baseline flip diffing (`--compare`), and native **Langfuse Experiments** publishing:
+
+```bash
+# Quick smoke run published to Langfuse Experiments
+uv run python -m evals.run_eval \
+  --name smoke-flash-lite \
+  --split dev \
+  --limit 5 \
+  --trials 1 \
+  --pinecone stub \
+  --skip-judge \
+  --save-report evals/reports/smoke-flash-lite.json
+
+# Full multi-trial candidate run with hard gates & flip diff vs. baseline
+uv run python -m evals.run_eval \
+  --name candidate-flash \
+  --split dev \
+  --trials 3 \
+  --model gemini-2.5-flash \
+  --pinecone live \
+  --enforce-hard-gates \
+  --compare evals/reports/smoke-flash-lite.json
+```
+
+#### Sample Langfuse Experiment Results (`smoke-flash-lite`)
+![Langfuse Experiment Results](docs/images/evals/langfuse-experiment-smoke.jpg)
+
 ---
 
 ## Testing
@@ -474,12 +503,12 @@ uv run python -m evals.sync_dataset --split all
 Tests are organized by type (`tests/unit/` vs. `tests/integration/`) and module, with Langfuse disabled and `LANGGRAPH_STRICT_MSGPACK=true` enabled automatically in `tests/conftest.py`:
 
 ```bash
-# Fast offline unit, API & eval tests (57 tests, no Docker required)
+# Fast offline unit, API & eval tests (60 tests, no Docker required)
 uv run pytest tests/unit --cov=src
 
 # Real Docker PostgreSQL 16 + Redis 7 integration tests (5 tests, mocked LLM/Pinecone)
 uv run pytest -m integration
 
-# Full suite + coverage report (62 tests, ~97% coverage)
+# Full suite + coverage report (65 tests, ~97% coverage)
 uv run pytest --cov=src
 ```

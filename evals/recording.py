@@ -6,10 +6,11 @@ import time
 from typing import Any
 import uuid
 
+from langchain_core.callbacks import BaseCallbackHandler
 from langgraph.checkpoint.memory import MemorySaver
 
 from evals.schemas import ClauseCatalog, EvalCase
-from src.core.errors import UpstreamUnavailableError
+from src.core.errors import ExtractionFailedError, UpstreamUnavailableError
 from src.domain.enums import WorkflowStatus
 from src.domain.ports import ContractAuditor, ContractSearch, InvoiceExtractor
 from src.domain.schemas import PurchaseOrder
@@ -127,6 +128,23 @@ class InMemoryPaymentLock:
         return True
 
 
+class TokenUsageCallbackHandler(BaseCallbackHandler):
+    """Lightweight LangChain callback that sums LLM input/output tokens across a trial."""
+
+    def __init__(self) -> None:
+        self.input_tokens: int = 0
+        self.output_tokens: int = 0
+
+    def on_llm_end(self, response: Any, **kwargs: Any) -> None:
+        for generation_list in getattr(response, "generations", None) or []:
+            for gen in generation_list:
+                message = getattr(gen, "message", None)
+                usage = getattr(message, "usage_metadata", None) if message is not None else None
+                if isinstance(usage, dict):
+                    self.input_tokens += int(usage.get("input_tokens") or 0)
+                    self.output_tokens += int(usage.get("output_tokens") or 0)
+
+
 @dataclass
 class EvalRunTrace:
     case_id: str
@@ -142,6 +160,8 @@ class EvalRunTrace:
     retrieved_clause_ids: list[str] = field(default_factory=list)
     parse_error: str | None = None
     latency_seconds: float = 0.0
+    input_tokens: int = 0
+    output_tokens: int = 0
 
 
 def run_case_with_recording(
@@ -177,9 +197,12 @@ def run_case_with_recording(
     graph = build_graph(deps, checkpointer=checkpointer)
 
     thread_id = f"eval-{case.id}-t{trial_index}-{uuid.uuid4().hex[:8]}"
-    config: dict[str, Any] = {"configurable": {"thread_id": thread_id}}
-    if callbacks:
-        config["callbacks"] = callbacks
+    token_tracker = TokenUsageCallbackHandler()
+    all_callbacks = [token_tracker, *(callbacks or [])]
+    config: dict[str, Any] = {
+        "configurable": {"thread_id": thread_id},
+        "callbacks": all_callbacks,
+    }
 
     initial_state = new_invoice_state(
         thread_id=thread_id,
@@ -194,7 +217,7 @@ def run_case_with_recording(
             for node_name in event.keys():
                 if not node_name.startswith("__"):
                     executed_nodes.append(node_name)
-    except (UpstreamUnavailableError, ValueError, TypeError, KeyError) as exc:
+    except (ExtractionFailedError, UpstreamUnavailableError, ValueError, TypeError, KeyError) as exc:
         parse_error = f"{type(exc).__name__}: {exc}"
     except Exception as exc:  # pragma: no cover - defensive fallback
         parse_error = f"{type(exc).__name__}: {exc}"
@@ -227,4 +250,6 @@ def run_case_with_recording(
         retrieved_clause_ids=recorder.unique_clause_ids(),
         parse_error=parse_error,
         latency_seconds=round(elapsed, 4),
+        input_tokens=token_tracker.input_tokens,
+        output_tokens=token_tracker.output_tokens,
     )
