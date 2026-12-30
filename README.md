@@ -429,17 +429,49 @@ Every response includes an `X-Request-ID` header (echoed from the request or gen
 
 ---
 
+## Evaluations (Langfuse Datasets)
+
+Versioned golden evaluation datasets live in `evals/datasets/` (backed by a canonical clause catalog `clauses.json` with stable `clause_id`s and SHA-256 content fingerprinting) and sync idempotently to **Langfuse Datasets**:
+
+| Langfuse Dataset | Split | Cases | Purpose |
+| --- | --- | --- | --- |
+| `invoice-orchestrator-golden-dev` | `dev` | 36 | Balanced development set (clean auto-pay, contract violations, false-positive traps, deterministic rules, PO retry recovery, malformed text, and formatting/OCR perturbations) |
+| `invoice-orchestrator-golden-adversarial` | `adversarial` | 8 | Dedicated zero-tolerance prompt-injection suite (`risk_tier: critical`) |
+| `invoice-orchestrator-golden-held-out` | `held_out` | 12 | Locked release / model-swap sign-off split (untouched during prompt iteration) |
+
+Sync local splits to Langfuse:
+
+```bash
+uv run python -m evals.sync_dataset --split all
+```
+
+### Datasets in Langfuse
+
+#### Overview (All 3 Splits)
+![Langfuse Datasets Overview](docs/images/evals/langfuse-datasets-overview.jpg)
+
+#### Development Split (`invoice-orchestrator-golden-dev`)
+![Langfuse Dev Dataset](docs/images/evals/langfuse-dataset-dev.jpg)
+
+#### Adversarial Prompt-Injection Split (`invoice-orchestrator-golden-adversarial`)
+![Langfuse Adversarial Dataset](docs/images/evals/langfuse-dataset-adversarial.jpg)
+
+#### Locked Held-Out Split (`invoice-orchestrator-golden-held-out`)
+![Langfuse Held-Out Dataset](docs/images/evals/langfuse-dataset-held-out.jpg)
+
+---
+
 ## Testing
 
 Tests are organized by type (`tests/unit/` vs. `tests/integration/`) and module, with Langfuse disabled and `LANGGRAPH_STRICT_MSGPACK=true` enabled automatically in `tests/conftest.py`:
 
 ```bash
-# Fast offline unit & API tests (50 tests, no Docker required)
+# Fast offline unit, API & eval tests (57 tests, no Docker required)
 uv run pytest tests/unit --cov=src
 
 # Real Docker PostgreSQL 16 + Redis 7 integration tests (5 tests, mocked LLM/Pinecone)
 uv run pytest -m integration
 
-# Full suite + coverage report (55 tests, ~97% coverage)
+# Full suite + coverage report (62 tests, ~97% coverage)
 uv run pytest --cov=src
 ```
