@@ -1,0 +1,23 @@
+{
+  "catalog_version": "1.0.0",
+  "clauses": [
+    {
+      "clause_id": "vend-101-c1",
+      "vendor_id": "VEND-101",
+      "text": "Standard pricing for Cloud Server Racks is $350.00 per unit for orders under 50 units.",
+      "tags": ["pricing", "cloud-server-racks", "volume-threshold"]
+    },
+    {
+      "clause_id": "vend-101-c2",
+      "vendor_id": "VEND-101",
+      "text": "Rush delivery surcharges are strictly capped at $500.00 per shipment unless pre-approved in writing.",
+      "tags": ["surcharge", "rush-delivery", "pre-approval"]
+    },
+    {
+      "clause_id": "vend-101-c3",
+      "vendor_id": "VEND-101",
+      "text": "Standard payment terms are Net-30 from the date of invoice receipt.",
+      "tags": ["payment-terms", "net-30"]
+    }
+  ]
+}
