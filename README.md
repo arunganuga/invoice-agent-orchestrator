@@ -427,6 +427,14 @@ Every response includes an `X-Request-ID` header (echoed from the request or gen
   - `src/worker/main.py` flushes Langfuse per job and on worker shutdown; `src/api/app.py` flushes on FastAPI `lifespan` shutdown.
   - Adapter spans: `pinecone_contract_search` (`retriever`), `postgres_po_lookup` (`span`), `redis_idempotency_lock` (`span`).
 
+### Sample Langfuse Traces
+
+#### Workflow Trace Tree & Retriever Span (`extract` → `audit` / `pinecone_contract_search` → `validate` → `escalate`)
+![Langfuse Workflow Trace Tree](docs/images/tracing/langfuse-trace-tree.jpg)
+
+#### Session View (Grouped `run` + Human-in-the-Loop `resume` Traces)
+![Langfuse Session View](docs/images/tracing/langfuse-session-view.jpg)
+
 ---
 
 ## Evaluations (Langfuse Datasets)
