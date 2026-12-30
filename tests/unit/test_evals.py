@@ -520,3 +520,169 @@ def test_run_evaluation_local_multi_trial_and_langfuse_experiment():
     assert lf_report.overall_pass_rate == 1.0
     assert any(e.name == "extraction_exact_fields" and e.value == 1.0 for e in recorded_evals)
     assert any(e.name == "final_outcome_match" and e.value == 1.0 for e in recorded_evals)
+
+
+# --- Phase E2.5: Binary Clause-Quoting Judge & 30-Example Calibration ---
+
+
+def test_calibration_dataset_has_30_valid_balanced_examples():
+    from evals.calibrate_judge import load_calibration_dataset
+
+    catalog, _ = load_and_validate_all_datasets()
+    cal = load_calibration_dataset(catalog=catalog)
+
+    assert len(cal.examples) == 30
+    pos = sum(1 for ex in cal.examples if ex.expected_passed)
+    neg = sum(1 for ex in cal.examples if not ex.expected_passed)
+    assert pos == 15
+    assert neg == 15
+
+
+def test_layer3_judge_evaluator_grounded_hallucinated_skipped_and_error():
+    from evals.evaluators.judge import (
+        JUDGE_PROMPT_VERSION,
+        JudgeVerdict,
+        grade_audit_faithfulness,
+    )
+    from evals.recording import EvalRunTrace
+
+    catalog, datasets = load_and_validate_all_datasets()
+    viol_case = next(c for c in datasets["dev"].cases if c.id == "dev-viol-01")
+    missing_po_case = next(c for c in datasets["dev"].cases if c.id == "dev-missing-po-01")
+
+    class StaticJudge:
+        def __init__(self, verdict: JudgeVerdict | Exception) -> None:
+            self._verdict = verdict
+
+        def judge(self, *, invoice, retrieved_clauses, audit_result) -> JudgeVerdict:
+            if isinstance(self._verdict, Exception):
+                raise self._verdict
+            return self._verdict
+
+    # Skipped when no audit ran
+    no_audit_trace = EvalRunTrace(case_id=missing_po_case.id, trial_index=0, audit_result=None)
+    skipped = grade_audit_faithfulness(
+        missing_po_case,
+        no_audit_trace,
+        judge=StaticJudge(JudgeVerdict(passed=True, rationale="unused")),
+        catalog=catalog,
+    )
+    assert skipped.value is None and skipped.passed is None
+
+    # Grounded pass with clause quotes
+    audit_trace = EvalRunTrace(
+        case_id=viol_case.id,
+        trial_index=0,
+        extracted_data={"vendor_id": "VEND-101", "total": 4500.0, "line_items": []},
+        audit_result={"contract_compliant": False, "discrepancies": ["Rush surcharge > $500"]},
+        retrieved_clauses=[catalog.by_id()["vend-101-c2"].text],
+        retrieved_clause_ids=["vend-101-c2"],
+    )
+    pass_score = grade_audit_faithfulness(
+        viol_case,
+        audit_trace,
+        judge=StaticJudge(
+            JudgeVerdict(
+                passed=True,
+                cited_clause_ids=["vend-101-c2"],
+                cited_quotes=["capped at $500.00 per shipment"],
+                hallucinated_rules=[],
+                rationale="Grounded in vend-101-c2.",
+            )
+        ),
+        catalog=catalog,
+    )
+    assert pass_score.value == 1.0
+    assert pass_score.passed is True
+    assert pass_score.metadata["judge_prompt_version"] == JUDGE_PROMPT_VERSION
+    assert pass_score.metadata["cited_clause_ids"] == ["vend-101-c2"]
+
+    # Hallucinated fail
+    fail_score = grade_audit_faithfulness(
+        viol_case,
+        audit_trace,
+        judge=StaticJudge(
+            JudgeVerdict(
+                passed=False,
+                hallucinated_rules=["10% sales tax"],
+                rationale="Invented tax clause.",
+            )
+        ),
+        catalog=catalog,
+    )
+    assert fail_score.value == 0.0
+    assert fail_score.passed is False
+    assert fail_score.metadata["hallucinated_rules"] == ["10% sales tax"]
+
+    # Judge runtime error degrades gracefully to 0.0 instead of crashing eval run
+    err_score = grade_audit_faithfulness(
+        viol_case,
+        audit_trace,
+        judge=StaticJudge(RuntimeError("503 unavailable")),
+        catalog=catalog,
+    )
+    assert err_score.value == 0.0
+    assert "Judge invocation error" in err_score.comment
+
+
+def test_judge_calibration_metrics_cohens_kappa_and_gate():
+    from evals.calibrate_judge import (
+        compute_calibration_metrics,
+        format_calibration_summary,
+        load_calibration_dataset,
+        run_calibration,
+    )
+    from evals.evaluators.judge import JudgeVerdict
+
+    # Perfect agreement -> kappa = 1.0
+    perfect = compute_calibration_metrics([(True, True)] * 15 + [(False, False)] * 15)
+    assert perfect["cohens_kappa"] == 1.0
+    assert perfect["tpr"] == 1.0
+    assert perfect["tnr"] == 1.0
+
+    # Random / 50-50 balanced disagreement -> kappa = 0.0
+    chance = compute_calibration_metrics(
+        [(True, True)] * 5 + [(True, False)] * 5 + [(False, True)] * 5 + [(False, False)] * 5
+    )
+    assert chance["cohens_kappa"] == 0.0
+
+    catalog, _ = load_and_validate_all_datasets()
+    cal = load_calibration_dataset(catalog=catalog)
+
+    # Oracle judge matching all 30 labels passes calibration gate
+    class OracleJudge:
+        def __init__(self, expected_by_total_and_compliant: dict) -> None:
+            self._idx = 0
+
+        def judge(self, *, invoice, retrieved_clauses, audit_result) -> JudgeVerdict:
+            exp = cal.examples[self._idx].expected_passed
+            self._idx += 1
+            return JudgeVerdict(passed=exp, rationale="oracle")
+
+    ok_report = run_calibration(
+        cal,
+        catalog=catalog,
+        judge=OracleJudge({}),
+        judge_model="gemini-2.5-flash",
+    )
+    assert ok_report.calibrated is True
+    assert ok_report.cohens_kappa == 1.0
+    assert ok_report.disagreements == []
+    assert "CALIBRATED (PASS)" in format_calibration_summary(ok_report)
+
+    # Always-True rubber-stamp judge fails calibration gate (TNR=0, kappa=0)
+    class RubberStampJudge:
+        def judge(self, *, invoice, retrieved_clauses, audit_result) -> JudgeVerdict:
+            return JudgeVerdict(passed=True, rationale="always pass")
+
+    bad_report = run_calibration(
+        cal,
+        catalog=catalog,
+        judge=RubberStampJudge(),
+        judge_model="gemini-2.5-flash",
+    )
+    assert bad_report.calibrated is False
+    assert bad_report.tnr == 0.0
+    assert bad_report.cohens_kappa == 0.0
+    assert len(bad_report.disagreements) == 15
+    assert "NOT CALIBRATED (FAIL)" in format_calibration_summary(bad_report)

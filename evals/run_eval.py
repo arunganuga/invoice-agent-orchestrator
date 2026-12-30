@@ -16,6 +16,12 @@ from langfuse import Evaluation, get_client
 from pinecone import Pinecone
 
 from evals.evaluators.component import EvalScore
+from evals.evaluators.judge import (
+    JUDGE_PROMPT_VERSION,
+    GeminiAuditFaithfulnessJudge,
+    compute_judge_prompt_sha256,
+    grade_audit_faithfulness,
+)
 from evals.evaluators.outcome import evaluate_trial
 from evals.recording import StubContractSearch, run_case_with_recording
 from evals.reporting import (
@@ -41,7 +47,7 @@ from src.core.config import load_settings
 from src.domain.ports import ContractAuditor, ContractSearch, InvoiceExtractor
 from src.workflow import prompts
 
-DEFAULT_JUDGE_MODEL = "gemini-2.5-flash"
+DEFAULT_JUDGE_MODEL = "gemini-3.5-flash"
 
 
 def compute_prompt_sha256() -> str:
@@ -95,6 +101,8 @@ def build_run_metadata(
         "git_sha": current_git_sha(),
         "model": model,
         "judge_model": judge_model,
+        "judge_prompt_version": JUDGE_PROMPT_VERSION if judge_model else None,
+        "judge_prompt_sha256": compute_judge_prompt_sha256() if judge_model else None,
         "prompt_version": prompts.PROMPT_VERSION,
         "prompt_sha256": compute_prompt_sha256(),
         "top_k": top_k,
@@ -287,7 +295,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--judge-model",
         default=DEFAULT_JUDGE_MODEL,
-        help=f"Gemini judge model (default: {DEFAULT_JUDGE_MODEL}; activated in Phase E2.5).",
+        help=f"Gemini judge model for Layer 3 faithfulness grading (default: {DEFAULT_JUDGE_MODEL}).",
     )
     parser.add_argument("--skip-judge", action="store_true", help="Run deterministic Layer 1 & 2 evaluators only.")
     parser.add_argument("--top-k", type=int, default=None, help="Contract search top_k (default: Settings.contract_search_top_k).")
@@ -357,6 +365,20 @@ def main(argv: list[str] | None = None) -> int:
         pinecone_mode=args.pinecone,
     )
 
+    extra_evaluator = None
+    if not args.skip_judge:
+        judge_llm = ChatGoogleGenerativeAI(
+            model=args.judge_model,
+            timeout=settings.llm_timeout_seconds,
+            max_retries=settings.llm_max_retries,
+        )
+        judge = GeminiAuditFaithfulnessJudge(judge_llm)
+
+        def _judge_eval(case: EvalCase, trace: Any) -> list[EvalScore]:
+            return [grade_audit_faithfulness(case, trace, judge=judge, catalog=catalog)]
+
+        extra_evaluator = _judge_eval
+
     langfuse_client = None if args.local_only else get_client()
     report = run_evaluation(
         run_name=run_name,
@@ -374,6 +396,7 @@ def main(argv: list[str] | None = None) -> int:
         max_concurrency=args.max_concurrency,
         metadata=metadata,
         langfuse_client=langfuse_client,
+        extra_evaluator=extra_evaluator,
     )
 
     if args.save_report is not None:
