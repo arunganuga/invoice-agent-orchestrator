@@ -239,16 +239,29 @@ sequenceDiagram
 
 ```text
 invoice-agent-orchestrator/
-├── .env.example                # All backend Settings & observability env vars
+├── .env.example                # All backend Settings, eval sampling & observability env vars
+├── .github/workflows/ci.yml    # Offline PR CI (backend unit/eval tests + frontend Vite build)
 ├── .python-version             # Pinned Python version for uv
 ├── alembic.ini                 # Alembic migration config
 ├── alembic/
 │   ├── env.py                  # Loads Settings.database_url for migrations
-│   └── versions/               # 0001 workflow_threads, 0002 workflow_decisions, 0003 error_message
+│   └── versions/               # 0001 threads, 0002 decisions, 0003 error_message, 0004 eval_feedback
 ├── docker-compose.yml          # Local Postgres, Redis, and Pinecone Local services
+├── docs/images/                # Langfuse tracing & evaluation screenshots
+├── evals/                      # 3-layer LLM evaluation harness & online feedback flywheel
+│   ├── datasets/               # clauses.json + versioned dev (36), adversarial (8), held_out (12) splits
+│   ├── calibration/            # 30 hand-labeled examples for binary judge calibration
+│   ├── evaluators/             # Layer 1 (component), Layer 2 (outcome/safety), Layer 3 (binary Gemini judge)
+│   ├── recording.py            # RecordingContractSearch, StubContractSearch, token & trajectory capture
+│   ├── reporting.py            # Confusion matrix, 95% Wilson CIs, flip diffing, hard & budget gates
+│   ├── redaction.py            # PII redaction before promoting production traces to datasets
+│   ├── sync_dataset.py         # Idempotent local JSON -> Langfuse Datasets sync CLI
+│   ├── calibrate_judge.py      # Judge calibration CLI (TPR, TNR, Cohen's kappa gate)
+│   ├── run_eval.py             # Multi-trial experiment runner & Langfuse Experiments publisher
+│   └── export_overrides.py     # Exports redacted production overrides & false auto-pays as eval candidates
 ├── pyproject.toml              # Project dependencies, pytest & coverage config
 ├── uv.lock                     # Reproducible dependency lockfile
-├── invoice-agent-ui/           # React + Vite SPA with live 1s polling & HITL UI
+├── invoice-agent-ui/           # React + Vite SPA with live 1s polling, HITL & QA spot-check UI
 │   ├── .env.example            # VITE_API_URL config
 │   └── src/App.jsx
 ├── scripts/
@@ -259,8 +272,8 @@ invoice-agent-orchestrator/
 ├── tests/
 │   ├── conftest.py             # Shared test env setup (Langfuse off, strict msgpack on)
 │   ├── fakes.py                # Lightweight in-memory fakes & graph factories
-│   ├── unit/                   # 50 offline per-module unit & API tests
-│   └── integration/            # 5 Docker testcontainers tests (Postgres 16 + Redis 7)
+│   ├── unit/                   # 67 offline per-module unit, API & eval tests
+│   └── integration/            # 6 Docker testcontainers tests (Postgres 16 + Redis 7)
 └── src/
     ├── core/                   # App-wide config, DI container, errors, metrics & request-ID contextvars
     │   ├── config.py           # pydantic-settings BaseSettings & structured logging setup
@@ -269,18 +282,18 @@ invoice-agent-orchestrator/
     │   ├── metrics.py          # Prometheus counters & histograms
     │   └── observability.py    # contextvars request_id & RequestIdLogFilter
     ├── domain/                 # Pure domain layer (zero framework/DB imports)
-    │   ├── enums.py            # WorkflowStatus & Decision StrEnums
+    │   ├── enums.py            # WorkflowStatus, Decision & OverrideReasonCode StrEnums
     │   ├── schemas.py          # Pydantic models (LineItem, ExtractedInvoice, PurchaseOrder, AuditResult)
-    │   ├── ports.py            # Narrow Protocol interfaces (Extractor, Auditor, PORepo, Search, Lock, JobQueue)
+    │   ├── ports.py            # Narrow Protocol interfaces (+ EvalFeedback)
     │   └── rules.py            # Pluggable deterministic & compliance validation rules engine
     ├── workflow/               # LangGraph orchestration layer
     │   ├── state.py            # Typed InvoiceState, sub-dicts & new_invoice_state()
     │   ├── prompts.py          # Versioned system/human prompt templates (v2)
     │   ├── nodes.py            # Graph nodes receiving narrow protocol/rule dependencies
     │   └── graph.py            # GraphDeps & StateGraph builder/routers
-    ├── adapters/               # Concrete Gemini, Postgres PO, Pinecone, Redis Lock, and Arq adapters
+    ├── adapters/               # Gemini, Postgres PO, Pinecone, Redis Lock, Arq & LangfuseFeedback adapters
     ├── repositories/           # PostgresThreadRepository (FOR UPDATE) & PostgresDecisionRepository
-    ├── services/               # WorkflowService (lifecycle, guards, enqueue/execute, reconciliation)
+    ├── services/               # WorkflowService (lifecycle, guards, trace binding, QA sampling, feedback)
     ├── api/                    # FastAPI transport layer (app, deps, DTOs, middleware, exception handlers, routes)
     │   ├── app.py
     │   ├── deps.py
@@ -403,14 +416,15 @@ Every response includes an `X-Request-ID` header (echoed from the request or gen
 | `GET` | `/threads/{thread_id}` | `200` / `404` | Get live state, `active_nodes`, `decisions`, `has_invoice`, pending `interrupt`, and `error` (pass `?include_raw=true` to include `raw_invoice_text`) |
 | `DELETE` | `/threads/{thread_id}` | `200` / `404` | Idempotently delete LangGraph checkpoints first, then the thread row |
 | `POST` | `/threads/{thread_id}/run` | `202` / `404` / `409` / `422` / `503` | Enqueue an async workflow run on `{"raw_invoice_text": "..."}` (allowed only from `NEW` or `FAILED`) |
-| `POST` | `/threads/{thread_id}/resume` | `202` / `404` / `409` / `422` / `503` | Enqueue an async resume with `{"decision": "approve" \| "reject", "reviewer"?: "...", "comment"?: "..."}` and persist audit record |
+| `POST` | `/threads/{thread_id}/resume` | `202` / `404` / `409` / `422` / `503` | Enqueue an async resume with `{"decision": "approve" \| "reject", "reviewer"?: "...", "comment"?: "...", "override_reason_code"?: "..."}`, persist audit record, and log fail-open Langfuse scores |
+| `POST` | `/threads/{thread_id}/audit-review` | `200` / `404` / `409` / `422` | Record a post-payment QA spot-check verdict (`{"valid": true \| false, "reviewer"?: "...", "comment"?: "..."}`) on a `PAID` thread and log `auto_pay_audit` to Langfuse |
 
 ---
 
 ## Database Tables
 
-- **`workflow_threads`** (managed by Alembic migrations `0001` & `0003`): thread metadata (`thread_id`, `title`, `status`, `created_at`, `updated_at`, `error_message`).
-- **`workflow_decisions`** (managed by Alembic migration `0002`): audit trail table for human review decisions (`id`, `thread_id`, `decision`, `reviewer`, `comment`, `decided_at`).
+- **`workflow_threads`** (managed by Alembic migrations `0001`, `0003` & `0004`): thread metadata (`thread_id`, `title`, `status`, `created_at`, `updated_at`, `error_message`, `last_trace_id`, `audit_sampled`, `audit_review_valid`, `audit_reviewed_at`).
+- **`workflow_decisions`** (managed by Alembic migrations `0002` & `0004`): audit trail table for human review decisions (`id`, `thread_id`, `decision`, `reviewer`, `comment`, `override_reason_code`, `decided_at`).
 - **`purchase_orders`** (created by `scripts/seed_postgres.py`): sample ERP purchase orders (`po_number`, `vendor_id`, `max_amount`, `status`).
 - **LangGraph checkpoint tables** (created by `checkpointer.setup()`): `checkpoints`, `checkpoint_blobs`, `checkpoint_writes`, and `checkpoint_migrations`.
 
@@ -519,19 +533,56 @@ Key signals surfaced immediately by this smoke run:
 - **Transient upstream error isolation (`dev-clean-02`):** a Gemini `503 UNAVAILABLE` spike was tracked under `schema_parse_failure` / `ERROR` rather than polluting model quality scores.
 - **Actionable prompt insight (`dev-clean-05`):** extraction (`1.0`) and retrieval (`1.0`) succeeded, but the auditor flagged a discounted unit price (`$320 < $350` standard price) as non-compliant (`FP_ESCALATE`) — highlighting a concrete improvement for `AUDIT_SYSTEM_PROMPT`.
 
----
+### Layer 3 Judge Calibration (`evals/calibrate_judge.py`)
 
-## Testing
-
-Tests are organized by type (`tests/unit/` vs. `tests/integration/`) and module, with Langfuse disabled and `LANGGRAPH_STRICT_MSGPACK=true` enabled automatically in `tests/conftest.py`:
+Before trusting the binary, clause-quoting LLM-as-a-Judge (`audit_faithfulness_judge`, rubric `judge-v1`), calibrate it against the 30 hand-labeled audit outputs in `evals/calibration/judge_calibration.json` (default gate: **Cohen's $\kappa \ge 0.80$**, **TPR $\ge 0.85$**, **TNR $\ge 0.85$**):
 
 ```bash
-# Fast offline unit, API & eval tests (60 tests, no Docker required)
+# Calibrate judge on all 30 hand-labeled examples (add --delay-seconds 13 on Free Tier 5 RPM)
+uv run python -m evals.calibrate_judge --judge-model gemini-3.5-flash
+
+# Fast 4-example smoke calibration
+uv run python -m evals.calibrate_judge --judge-model gemini-3.5-flash-lite --limit 4
+```
+
+### Online Production Feedback Loop & Override Export
+
+- **Deterministic Trace Binding:** `WorkflowService.execute_run` generates `trace_id = Langfuse.create_trace_id()` up front, binds it via `CallbackHandler(trace_context={"trace_id": trace_id})`, and persists `workflow_threads.last_trace_id`.
+- **Attributed Human Overrides:** `POST /threads/{id}/resume` accepts an optional `override_reason_code` (`FALSE_POSITIVE_AUDIT`, `EXTRACTION_ERROR`, `BUSINESS_EXCEPTION`, `PO_AMENDED`, `OTHER`) and logs `human_decision`, `human_override`, and `override_reason_code` scores to Langfuse fail-open via `LangfuseFeedbackAdapter`.
+- **Auto-Pay QA Spot Checks:** `AUTO_PAY_AUDIT_SAMPLE_RATE` (default `5%`) flags a random slice of `PAID` threads (`audit_sampled = true`) for post-payment QA review via `POST /threads/{id}/audit-review`, logging `auto_pay_audit` (`1` = valid, `0` = false auto-pay) to counter selection bias.
+- **Promote Production Edge Cases to Golden Dataset:** Export PII-redacted candidate cases from production overrides & failed auto-pay audits for human review before merging into `evals/datasets/dev.json`:
+
+```bash
+uv run python -m evals.export_overrides --output evals/reports/candidates.json
+```
+
+### Release / Model-Swap Sign-Off
+
+```bash
+# Evaluate all splits (including locked held_out + adversarial) with hard safety gates
+uv run python -m evals.run_eval \
+  --name release-candidate \
+  --split all \
+  --trials 3 \
+  --model gemini-3.5-flash-lite \
+  --judge-model gemini-3.5-flash \
+  --pinecone live \
+  --enforce-hard-gates
+```
+
+---
+
+## Testing & CI
+
+Tests are organized by type (`tests/unit/` vs. `tests/integration/`) and module, with Langfuse disabled and `LANGGRAPH_STRICT_MSGPACK=true` enabled automatically in `tests/conftest.py`. GitHub Actions (`.github/workflows/ci.yml`) runs offline unit/eval tests and the frontend Vite build on every push/PR with zero API keys required:
+
+```bash
+# Fast offline unit, API & eval tests (67 tests, no Docker required)
 uv run pytest tests/unit --cov=src
 
-# Real Docker PostgreSQL 16 + Redis 7 integration tests (5 tests, mocked LLM/Pinecone)
+# Real Docker PostgreSQL 16 + Redis 7 integration tests (6 tests, mocked LLM/Pinecone)
 uv run pytest -m integration
 
-# Full suite + coverage report (65 tests, ~97% coverage)
+# Full suite + coverage report (73 tests)
 uv run pytest --cov=src
 ```

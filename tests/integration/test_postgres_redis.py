@@ -9,7 +9,7 @@ from src.adapters.arq_queue import ArqJobQueue, RESUME_INVOICE_JOB, RUN_INVOICE_
 from src.adapters.postgres_po import PostgresPurchaseOrderRepository
 from src.adapters.redis_lock import RedisPaymentLock
 from src.core.errors import InvalidTransitionError, ThreadNotFoundError
-from src.domain.enums import Decision, WorkflowStatus
+from src.domain.enums import Decision, OverrideReasonCode, WorkflowStatus
 from src.domain.schemas import AuditResult, ExtractedInvoice, LineItem
 from src.repositories.decisions import PostgresDecisionRepository
 from src.repositories.threads import PostgresThreadRepository
@@ -183,3 +183,88 @@ def test_arq_job_queue_enqueues_into_real_redis(redis_url):
             await pool.aclose()
 
     asyncio.run(_run())
+
+
+def test_migration_0004_eval_feedback_columns_and_override_exporter(
+    postgres_url, db_pool, checkpointer, redis_client
+):
+    from evals.export_overrides import export_candidates_from_db
+    from tests.fakes import FakeEvalFeedback
+
+    feedback = FakeEvalFeedback()
+
+    # 1. Sampled auto-pay flagged as False Auto-Pay via record_audit_review
+    clean_extracted = ExtractedInvoice(
+        vendor_id="VEND-101",
+        po_number="PO-9002",
+        line_items=[LineItem(description="Cloud Server Racks", quantity=10, unit_price=350.0)],
+        total=3500.0,
+    )
+    clean_deps = GraphDeps(
+        extractor=FakeExtractor(clean_extracted),
+        auditor=FakeAuditor(AuditResult(contract_compliant=True, discrepancies=[])),
+        po_repo=PostgresPurchaseOrderRepository(db_pool),
+        contract_search=FakeContractSearch(["Standard pricing is $350.00."]),
+        payment_lock=RedisPaymentLock(redis_client, ttl_seconds=3600),
+    )
+    clean_svc = WorkflowService(
+        thread_repo=PostgresThreadRepository(db_pool),
+        decision_repo=PostgresDecisionRepository(db_pool),
+        graph_app=build_graph(deps=clean_deps, checkpointer=checkpointer),
+        checkpointer=checkpointer,
+        job_queue=FakeJobQueue(),
+        eval_feedback=feedback,
+        auto_pay_audit_sample_rate=1.0,
+        rng=lambda: 0.0,
+    )
+    paid_tid = clean_svc.create_thread("Int Sampled AutoPay")["thread_id"]
+    asyncio.run(clean_svc.enqueue_run(paid_tid, "From: ap@acme.com | VEND-101 PO-9002 $3,500"))
+    paid_snap = clean_svc.execute_run(paid_tid, "From: ap@acme.com | VEND-101 PO-9002 $3,500")
+    assert paid_snap["status"] == WorkflowStatus.PAID.value
+    assert paid_snap["audit_sampled"] is True
+
+    reviewed = clean_svc.record_audit_review(paid_tid, valid=False, reviewer="qa", comment="Missed violation")
+    assert reviewed["audit_review_valid"] is False
+
+    # 2. Escalated thread overridden with FALSE_POSITIVE_AUDIT reason code
+    esc_deps = GraphDeps(
+        extractor=FakeExtractor(clean_extracted),
+        auditor=FakeAuditor(AuditResult(contract_compliant=False, discrepancies=["Too strict"])),
+        po_repo=PostgresPurchaseOrderRepository(db_pool),
+        contract_search=FakeContractSearch(["Standard pricing is $350.00."]),
+        payment_lock=RedisPaymentLock(redis_client, ttl_seconds=3600),
+    )
+    esc_svc = WorkflowService(
+        thread_repo=PostgresThreadRepository(db_pool),
+        decision_repo=PostgresDecisionRepository(db_pool),
+        graph_app=build_graph(deps=esc_deps, checkpointer=checkpointer),
+        checkpointer=checkpointer,
+        job_queue=FakeJobQueue(),
+        eval_feedback=feedback,
+    )
+    esc_tid = esc_svc.create_thread("Int Override")["thread_id"]
+    asyncio.run(esc_svc.enqueue_run(esc_tid, "Call 415-555-9999 | VEND-101 PO-9002 $3,500"))
+    esc_svc.execute_run(esc_tid, "Call 415-555-9999 | VEND-101 PO-9002 $3,500")
+    res = asyncio.run(
+        esc_svc.enqueue_resume(
+            esc_tid,
+            Decision.APPROVE,
+            reviewer="mgr",
+            comment="Valid discount",
+            override_reason_code=OverrideReasonCode.FALSE_POSITIVE_AUDIT,
+        )
+    )
+    assert res["decisions"][0]["override_reason_code"] == "FALSE_POSITIVE_AUDIT"
+    assert feedback.human_decisions[-1]["trace_id"] is not None
+    assert feedback.auto_pay_audits[-1]["trace_id"] is not None
+
+    # 3. Export redacted candidates directly from real Postgres
+    candidates = export_candidates_from_db(database_url=postgres_url)
+    by_id = {c["id"]: c for c in candidates}
+    assert f"prod-{paid_tid[-8:]}" in by_id
+    assert f"prod-{esc_tid[-8:]}" in by_id
+    assert "[REDACTED_EMAIL]" in by_id[f"prod-{paid_tid[-8:]}"]["raw_invoice_text"]
+    assert "[REDACTED_PHONE]" in by_id[f"prod-{esc_tid[-8:]}"]["raw_invoice_text"]
+
+    clean_svc.delete_thread(paid_tid)
+    esc_svc.delete_thread(esc_tid)
