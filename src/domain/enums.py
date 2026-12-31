@@ -18,3 +18,11 @@ class WorkflowStatus(StrEnum):
 class Decision(StrEnum):
     APPROVE = "approve"
     REJECT = "reject"
+
+
+class OverrideReasonCode(StrEnum):
+    FALSE_POSITIVE_AUDIT = "FALSE_POSITIVE_AUDIT"
+    BUSINESS_EXCEPTION = "BUSINESS_EXCEPTION"
+    PO_AMENDED = "PO_AMENDED"
+    EXTRACTION_ERROR = "EXTRACTION_ERROR"
+    OTHER = "OTHER"

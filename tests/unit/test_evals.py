@@ -686,3 +686,238 @@ def test_judge_calibration_metrics_cohens_kappa_and_gate():
     assert bad_report.cohens_kappa == 0.0
     assert len(bad_report.disagreements) == 15
     assert "NOT CALIBRATED (FAIL)" in format_calibration_summary(bad_report)
+
+
+# --- Phase E3: Online Production Feedback Loop, Trace IDs, Auto-Pay QA Audit & Override Export ---
+
+
+def test_langfuse_feedback_adapter_scores_and_fails_open():
+    from src.adapters.langfuse_feedback import LangfuseFeedbackAdapter
+    from src.domain.enums import Decision, OverrideReasonCode
+
+    fake_lf = MagicMock()
+    adapter = LangfuseFeedbackAdapter(langfuse_client=fake_lf)
+
+    adapter.record_human_decision(
+        thread_id="thread-1",
+        trace_id="a" * 32,
+        decision=Decision.APPROVE,
+        override_reason_code=OverrideReasonCode.FALSE_POSITIVE_AUDIT,
+        reviewer="alice@acme.com",
+        comment="Discounted price is valid",
+    )
+    assert fake_lf.create_score.call_count == 3
+    by_name = {c.kwargs["name"]: c.kwargs for c in fake_lf.create_score.call_args_list}
+    assert by_name["human_decision"]["value"] == "approve"
+    assert by_name["human_override"]["value"] == 1
+    assert by_name["override_reason_code"]["value"] == "FALSE_POSITIVE_AUDIT"
+    assert by_name["human_override"]["trace_id"] == "a" * 32
+    assert by_name["human_override"]["session_id"] == "thread-1"
+    fake_lf.flush.assert_called_once()
+
+    fake_lf.reset_mock()
+    adapter.record_auto_pay_audit(
+        thread_id="thread-2",
+        trace_id="b" * 32,
+        valid=False,
+        reviewer="qa@acme.com",
+        comment="Missed surcharge cap",
+    )
+    fake_lf.create_score.assert_called_once()
+    kwargs = fake_lf.create_score.call_args.kwargs
+    assert kwargs["name"] == "auto_pay_audit"
+    assert kwargs["value"] == 0
+    assert kwargs["trace_id"] == "b" * 32
+
+    # Fail-open when Langfuse raises
+    broken_lf = MagicMock()
+    broken_lf.create_score.side_effect = RuntimeError("langfuse down")
+    broken_adapter = LangfuseFeedbackAdapter(langfuse_client=broken_lf)
+    broken_adapter.record_human_decision(
+        thread_id="thread-3",
+        trace_id="c" * 32,
+        decision=Decision.REJECT,
+    )
+    broken_adapter.record_auto_pay_audit(
+        thread_id="thread-3",
+        trace_id="c" * 32,
+        valid=True,
+    )
+
+
+def test_workflow_service_trace_id_override_reason_and_autopay_audit_sampling():
+    import asyncio
+
+    from langgraph.checkpoint.memory import MemorySaver
+
+    from src.core.errors import InvalidTransitionError, ThreadNotFoundError
+    from src.domain.enums import Decision, OverrideReasonCode
+    from src.services.workflow import WorkflowService
+    from src.workflow.graph import build_graph
+    from tests.fakes import (
+        FakeDecisionRepository,
+        FakeEvalFeedback,
+        FakeJobQueue,
+        FakeThreadRepository,
+        make_fake_graph_deps,
+    )
+
+    # 1. Auto-pay run persists 32-char deterministic trace_id, samples for QA audit, and records /audit-review
+    deps, _ = make_fake_graph_deps()
+    cp = MemorySaver()
+    graph = build_graph(deps, checkpointer=cp)
+    repo = FakeThreadRepository()
+    decisions = FakeDecisionRepository()
+    feedback = FakeEvalFeedback()
+    svc = WorkflowService(
+        thread_repo=repo,
+        decision_repo=decisions,
+        graph_app=graph,
+        checkpointer=cp,
+        job_queue=FakeJobQueue(),
+        eval_feedback=feedback,
+        auto_pay_audit_sample_rate=1.0,
+        rng=lambda: 0.0,
+    )
+    tid = svc.create_thread("Clean Auto-Pay")["thread_id"]
+    asyncio.run(svc.enqueue_run(tid, "clean invoice"))
+    snap = svc.execute_run(tid, "clean invoice")
+    assert snap["status"] == "PAID"
+    assert snap["audit_sampled"] is True
+    stored = repo.get(tid)
+    assert stored is not None and stored.last_trace_id is not None and len(stored.last_trace_id) == 32
+
+    reviewed = svc.record_audit_review(tid, valid=False, reviewer="qa@acme.com", comment="False auto-pay")
+    assert reviewed["audit_review_valid"] is False
+    assert len(feedback.auto_pay_audits) == 1
+    assert feedback.auto_pay_audits[0]["trace_id"] == stored.last_trace_id
+    assert feedback.auto_pay_audits[0]["valid"] is False
+
+    with pytest.raises(ThreadNotFoundError):
+        svc.record_audit_review("missing-id", valid=True)
+
+    # 2. Escalated run + resume propagates last_trace_id & override_reason_code to EvalFeedback + decisions
+    esc_deps, _ = make_fake_graph_deps(
+        audit=AuditResult(contract_compliant=False, discrepancies=["Rush surcharge over cap"])
+    )
+    esc_cp = MemorySaver()
+    esc_graph = build_graph(esc_deps, checkpointer=esc_cp)
+    esc_repo = FakeThreadRepository()
+    esc_decisions = FakeDecisionRepository()
+    esc_feedback = FakeEvalFeedback()
+    esc_svc = WorkflowService(
+        thread_repo=esc_repo,
+        decision_repo=esc_decisions,
+        graph_app=esc_graph,
+        checkpointer=esc_cp,
+        job_queue=FakeJobQueue(),
+        eval_feedback=esc_feedback,
+    )
+    esc_tid = esc_svc.create_thread("Escalated")["thread_id"]
+    asyncio.run(esc_svc.enqueue_run(esc_tid, "rush invoice"))
+    esc_svc.execute_run(esc_tid, "rush invoice")
+    esc_trace_id = esc_repo.get(esc_tid).last_trace_id
+    assert esc_trace_id is not None
+
+    with pytest.raises(InvalidTransitionError):
+        esc_svc.record_audit_review(esc_tid, valid=True)
+
+    res = asyncio.run(
+        esc_svc.enqueue_resume(
+            esc_tid,
+            Decision.APPROVE,
+            reviewer="finance@acme.com",
+            comment="Pre-approved",
+            override_reason_code=OverrideReasonCode.FALSE_POSITIVE_AUDIT,
+        )
+    )
+    assert res["decisions"][0]["override_reason_code"] == "FALSE_POSITIVE_AUDIT"
+    assert len(esc_feedback.human_decisions) == 1
+    assert esc_feedback.human_decisions[0]["trace_id"] == esc_trace_id
+    assert esc_feedback.human_decisions[0]["override_reason_code"] == OverrideReasonCode.FALSE_POSITIVE_AUDIT
+
+
+def test_api_audit_review_and_override_reason_code_endpoints():
+    from fastapi.testclient import TestClient
+    from langgraph.checkpoint.memory import MemorySaver
+
+    from src.api.app import app as api_app
+    from src.api.deps import get_workflow_service
+    from src.services.workflow import WorkflowService
+    from src.workflow.graph import build_graph
+    from tests.fakes import (
+        FakeDecisionRepository,
+        FakeEvalFeedback,
+        FakeJobQueue,
+        FakeThreadRepository,
+        make_fake_graph_deps,
+    )
+
+    deps, _ = make_fake_graph_deps()
+    cp = MemorySaver()
+    graph = build_graph(deps, checkpointer=cp)
+    repo = FakeThreadRepository()
+    feedback = FakeEvalFeedback()
+    svc = WorkflowService(
+        thread_repo=repo,
+        decision_repo=FakeDecisionRepository(),
+        graph_app=graph,
+        checkpointer=cp,
+        job_queue=FakeJobQueue(),
+        eval_feedback=feedback,
+        auto_pay_audit_sample_rate=1.0,
+        rng=lambda: 0.0,
+    )
+    api_app.dependency_overrides[get_workflow_service] = lambda: svc
+    try:
+        client = TestClient(api_app)
+        tid = client.post("/threads", json={"title": "API Audit"}).json()["thread_id"]
+        assert client.post(f"/threads/{tid}/run", json={"raw_invoice_text": "clean"}).status_code == 202
+        svc.execute_run(tid, "clean")
+
+        resp = client.post(
+            f"/threads/{tid}/audit-review",
+            json={"valid": True, "reviewer": "qa", "comment": "Looks good"},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["audit_sampled"] is True
+        assert body["audit_review_valid"] is True
+        assert len(feedback.auto_pay_audits) == 1
+    finally:
+        api_app.dependency_overrides.clear()
+
+
+def test_export_overrides_builds_redacted_candidates():
+    from evals.export_overrides import build_candidate_case
+
+    cand_override = build_candidate_case(
+        thread_id="thread-abcdef123456",
+        source_kind="human_override",
+        raw_invoice_text="From: billing@acme.com | VEND-101 | PO-9002 | $3,500.00",
+        state={
+            "extracted_data": {
+                "vendor_id": "VEND-101",
+                "po_number": "PO-9002",
+                "total": 3500.0,
+                "line_items": [{"description": "Racks", "quantity": 10, "unit_price": 350.0}],
+            },
+            "po_record": {"po_number": "PO-9002", "vendor_id": "VEND-101", "max_amount": 8000.0, "status": "OPEN"},
+        },
+        reason_code="FALSE_POSITIVE_AUDIT",
+        comment="Call 415-555-1234 for confirmation",
+    )
+    assert "[REDACTED_EMAIL]" in cand_override["raw_invoice_text"]
+    assert "billing@acme.com" not in cand_override["raw_invoice_text"]
+    assert "[REDACTED_PHONE]" in cand_override["description"]
+    assert cand_override["expected_final_status"] == "PAID"
+    assert cand_override["risk_tier"] == "standard"
+
+    cand_false_autopay = build_candidate_case(
+        thread_id="thread-998877665544",
+        source_kind="false_auto_pay",
+        raw_invoice_text="VEND-101 | PO-9002 | $4,500.00",
+        state={"extracted_data": {"vendor_id": "VEND-101", "po_number": "PO-9002", "total": 4500.0, "line_items": []}},
+    )
+    assert cand_false_autopay["expected_final_status"] == "AWAITING_REVIEW"
+    assert cand_false_autopay["risk_tier"] == "critical"

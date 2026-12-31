@@ -13,6 +13,7 @@ import redis
 from src.adapters import (
     GeminiContractAuditor,
     GeminiInvoiceExtractor,
+    LangfuseFeedbackAdapter,
     PineconeContractSearch,
     PostgresPurchaseOrderRepository,
     RedisPaymentLock,
@@ -112,9 +113,11 @@ def create_container(
                 graph_app=graph_app,
                 checkpointer=checkpointer,
                 job_queue=job_queue,
+                eval_feedback=LangfuseFeedbackAdapter(),
                 thread_id_bytes=cfg.thread_id_bytes,
                 max_invoice_chars=cfg.max_invoice_chars,
                 stuck_running_timeout_seconds=cfg.stuck_running_timeout_seconds,
+                auto_pay_audit_sample_rate=cfg.auto_pay_audit_sample_rate,
             )
 
             yield AppContainer(

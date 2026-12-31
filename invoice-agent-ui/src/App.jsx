@@ -10,6 +10,15 @@ Items delivered:
 - 1x Rush Delivery Surcharge @ $1,000.00
 Total Due: $4,500.00 (Net-30). Thanks!`;
 
+const OVERRIDE_REASONS = [
+  { value: "", label: "Override reason (optional)" },
+  { value: "FALSE_POSITIVE_AUDIT", label: "False Positive — AI Auditor too strict" },
+  { value: "EXTRACTION_ERROR", label: "Extraction Error — AI misread invoice" },
+  { value: "BUSINESS_EXCEPTION", label: "Business Exception — Approved override" },
+  { value: "PO_AMENDED", label: "PO Amended / Updated" },
+  { value: "OTHER", label: "Other" },
+];
+
 const NODE_LABELS = {
   extract: "Extracting invoice details",
   audit: "Auditing PO & vendor contracts",
@@ -31,6 +40,7 @@ export default function App() {
   const [invoiceText, setInvoiceText] = useState(SAMPLE_INVOICE);
   const [reviewer, setReviewer] = useState("");
   const [comment, setComment] = useState("");
+  const [overrideReasonCode, setOverrideReasonCode] = useState("");
   const [showRaw, setShowRaw] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [requestError, setRequestError] = useState(null);
@@ -55,6 +65,7 @@ export default function App() {
     setShowRaw(false);
     setReviewer("");
     setComment("");
+    setOverrideReasonCode("");
     setRequestError(null);
     await fetchThread(id, false);
   }, [fetchThread]);
@@ -150,6 +161,35 @@ export default function App() {
           decision,
           reviewer: reviewer.trim() || null,
           comment: comment.trim() || null,
+          override_reason_code: overrideReasonCode || null,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setRequestError(data.detail || `Request failed (${res.status})`);
+        return;
+      }
+      setReviewer("");
+      setComment("");
+      setOverrideReasonCode("");
+      setThreadData(data);
+      await loadThreads();
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleAuditReview = async (valid) => {
+    setSubmitting(true);
+    setRequestError(null);
+    try {
+      const res = await fetch(`${API}/threads/${activeId}/audit-review`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          valid,
+          reviewer: reviewer.trim() || null,
+          comment: comment.trim() || null,
         }),
       });
       const data = await res.json();
@@ -212,7 +252,10 @@ export default function App() {
             >
               <div>
                 <div style={{ fontWeight: 600, fontSize: 14 }}>{t.title}</div>
-                <div style={{ fontSize: 11, color: t.status === "FAILED" ? "#dc2626" : "#555" }}>{t.status}</div>
+                <div style={{ fontSize: 11, color: t.status === "FAILED" ? "#dc2626" : "#555" }}>
+                  {t.status}
+                  {t.audit_sampled && t.audit_review_valid === null ? " · QA Spot Check" : ""}
+                </div>
               </div>
               <button
                 onClick={(e) => deleteThread(e, t.thread_id)}
@@ -293,6 +336,15 @@ export default function App() {
                     onChange={(e) => setReviewer(e.target.value)}
                     style={{ padding: 8, borderRadius: 6, border: "1px solid #d97706", background: "#fff" }}
                   />
+                  <select
+                    value={overrideReasonCode}
+                    onChange={(e) => setOverrideReasonCode(e.target.value)}
+                    style={{ padding: 8, borderRadius: 6, border: "1px solid #d97706", background: "#fff" }}
+                  >
+                    {OVERRIDE_REASONS.map((r) => (
+                      <option key={r.value} value={r.value}>{r.label}</option>
+                    ))}
+                  </select>
                   <input
                     type="text"
                     placeholder="Justification / audit comment (optional)"
@@ -320,6 +372,58 @@ export default function App() {
               </div>
             )}
 
+            {/* Post-Payment Auto-Pay QA Spot Check Banner */}
+            {threadData?.status === "PAID" && threadData?.audit_sampled && (
+              <div style={{ padding: 16, borderRadius: 8, background: "#f0f9ff", border: "1px solid #0284c7" }}>
+                <h3 style={{ marginTop: 0, color: "#0369a1" }}>QA Spot-Check (Sampled Auto-Pay)</h3>
+                {threadData.audit_review_valid !== null && threadData.audit_review_valid !== undefined ? (
+                  <p style={{ margin: 0, fontWeight: 600, color: threadData.audit_review_valid ? "#15803d" : "#b91c1c" }}>
+                    {threadData.audit_review_valid
+                      ? "Confirmed Valid Auto-Pay (logged to Langfuse)"
+                      : "Flagged as False Auto-Pay (logged to Langfuse for dataset promotion)"}
+                  </p>
+                ) : (
+                  <>
+                    <p style={{ marginTop: 0, fontSize: 13, color: "#334155" }}>
+                      This auto-paid invoice was randomly sampled for post-payment QA to detect false auto-pays.
+                    </p>
+                    <div style={{ display: "grid", gap: 8, marginBottom: 12 }}>
+                      <input
+                        type="text"
+                        placeholder="Auditor name or email (optional)"
+                        value={reviewer}
+                        onChange={(e) => setReviewer(e.target.value)}
+                        style={{ padding: 8, borderRadius: 6, border: "1px solid #0284c7", background: "#fff" }}
+                      />
+                      <input
+                        type="text"
+                        placeholder="QA audit notes (optional)"
+                        value={comment}
+                        onChange={(e) => setComment(e.target.value)}
+                        style={{ padding: 8, borderRadius: 6, border: "1px solid #0284c7", background: "#fff" }}
+                      />
+                    </div>
+                    <div style={{ display: "flex", gap: 10 }}>
+                      <button
+                        onClick={() => handleAuditReview(true)}
+                        disabled={busy}
+                        style={{ padding: "8px 16px", background: "#16a34a", color: "#fff", border: "none", borderRadius: 6, cursor: "pointer" }}
+                      >
+                        Confirm Valid Auto-Pay
+                      </button>
+                      <button
+                        onClick={() => handleAuditReview(false)}
+                        disabled={busy}
+                        style={{ padding: "8px 16px", background: "#dc2626", color: "#fff", border: "none", borderRadius: 6, cursor: "pointer" }}
+                      >
+                        Flag False Auto-Pay
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+
             {/* Human Decision Audit Trail */}
             {decisions.length > 0 && (
               <div style={{ padding: 14, borderRadius: 8, border: "1px solid #e2e8f0", background: "#fff" }}>
@@ -328,6 +432,7 @@ export default function App() {
                   {decisions.map((d) => (
                     <div key={d.id} style={{ fontSize: 13, padding: 8, background: "#f8fafc", borderRadius: 6 }}>
                       <strong>{d.decision.toUpperCase()}</strong>
+                      {d.override_reason_code ? ` [${d.override_reason_code}]` : ""}
                       {d.reviewer ? ` by ${d.reviewer}` : ""} —{" "}
                       <span style={{ color: "#666" }}>{new Date(d.decided_at).toLocaleString()}</span>
                       {d.comment && <div style={{ marginTop: 4, color: "#334155" }}>{d.comment}</div>}

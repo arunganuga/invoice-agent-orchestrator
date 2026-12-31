@@ -23,6 +23,10 @@ class ThreadRecord:
     created_at: datetime
     updated_at: datetime | None = None
     error_message: str | None = None
+    last_trace_id: str | None = None
+    audit_sampled: bool = False
+    audit_review_valid: bool | None = None
+    audit_reviewed_at: datetime | None = None
 
 
 class ThreadRepository(Protocol):
@@ -45,6 +49,12 @@ class ThreadRepository(Protocol):
         error_message: str | None = None,
     ) -> None: ...
 
+    def set_last_trace_id(self, thread_id: str, trace_id: str) -> None: ...
+
+    def mark_audit_sampled(self, thread_id: str) -> None: ...
+
+    def record_audit_review(self, thread_id: str, *, valid: bool) -> ThreadRecord: ...
+
     def delete(self, thread_id: str) -> bool: ...
 
     def lock_for_transition(
@@ -54,6 +64,12 @@ class ThreadRepository(Protocol):
         allowed_statuses: Collection[str],
         next_status: str,
     ) -> ThreadRecord: ...
+
+
+_THREAD_COLUMNS = (
+    "thread_id, title, status, created_at, updated_at, error_message, "
+    "last_trace_id, audit_sampled, audit_review_valid, audit_reviewed_at"
+)
 
 
 class PostgresThreadRepository:
@@ -70,10 +86,10 @@ class PostgresThreadRepository:
             with self._db_pool.connection() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
-                        """
+                        f"""
                         INSERT INTO workflow_threads (thread_id, title, status)
                         VALUES (%s, %s, %s)
-                        RETURNING thread_id, title, status, created_at, updated_at, error_message
+                        RETURNING {_THREAD_COLUMNS}
                         """,
                         (thread_id, title, status.value),
                     )
@@ -88,8 +104,8 @@ class PostgresThreadRepository:
             with self._db_pool.connection() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
-                        """
-                        SELECT thread_id, title, status, created_at, updated_at, error_message
+                        f"""
+                        SELECT {_THREAD_COLUMNS}
                         FROM workflow_threads
                         WHERE thread_id = %s
                         """,
@@ -106,8 +122,8 @@ class PostgresThreadRepository:
             with self._db_pool.connection() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
-                        """
-                        SELECT thread_id, title, status, created_at, updated_at, error_message
+                        f"""
+                        SELECT {_THREAD_COLUMNS}
                         FROM workflow_threads
                         ORDER BY created_at DESC
                         """
@@ -140,6 +156,62 @@ class PostgresThreadRepository:
             UPSTREAM_ERRORS_TOTAL.labels(service="postgres").inc()
             raise UpstreamUnavailableError("postgres", str(exc)) from exc
 
+    def set_last_trace_id(self, thread_id: str, trace_id: str) -> None:
+        try:
+            with self._db_pool.connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        UPDATE workflow_threads
+                        SET last_trace_id = %s, updated_at = NOW()
+                        WHERE thread_id = %s
+                        """,
+                        (trace_id, thread_id),
+                    )
+        except psycopg.Error as exc:
+            UPSTREAM_ERRORS_TOTAL.labels(service="postgres").inc()
+            raise UpstreamUnavailableError("postgres", str(exc)) from exc
+
+    def mark_audit_sampled(self, thread_id: str) -> None:
+        try:
+            with self._db_pool.connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        UPDATE workflow_threads
+                        SET audit_sampled = TRUE, updated_at = NOW()
+                        WHERE thread_id = %s
+                        """,
+                        (thread_id,),
+                    )
+        except psycopg.Error as exc:
+            UPSTREAM_ERRORS_TOTAL.labels(service="postgres").inc()
+            raise UpstreamUnavailableError("postgres", str(exc)) from exc
+
+    def record_audit_review(self, thread_id: str, *, valid: bool) -> ThreadRecord:
+        try:
+            with self._db_pool.connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"""
+                        UPDATE workflow_threads
+                        SET audit_sampled = TRUE,
+                            audit_review_valid = %s,
+                            audit_reviewed_at = NOW(),
+                            updated_at = NOW()
+                        WHERE thread_id = %s
+                        RETURNING {_THREAD_COLUMNS}
+                        """,
+                        (valid, thread_id),
+                    )
+                    row = cur.fetchone()
+            if row is None:
+                raise ThreadNotFoundError(thread_id)
+            return self._to_record(row)
+        except psycopg.Error as exc:
+            UPSTREAM_ERRORS_TOTAL.labels(service="postgres").inc()
+            raise UpstreamUnavailableError("postgres", str(exc)) from exc
+
     def delete(self, thread_id: str) -> bool:
         try:
             with self._db_pool.connection() as conn:
@@ -167,8 +239,8 @@ class PostgresThreadRepository:
                 with conn.transaction():
                     with conn.cursor() as cur:
                         cur.execute(
-                            """
-                            SELECT thread_id, title, status, created_at, updated_at, error_message
+                            f"""
+                            SELECT {_THREAD_COLUMNS}
                             FROM workflow_threads
                             WHERE thread_id = %s
                             FOR UPDATE
@@ -187,11 +259,11 @@ class PostgresThreadRepository:
                             )
 
                         cur.execute(
-                            """
+                            f"""
                             UPDATE workflow_threads
                             SET status = %s, error_message = NULL, updated_at = NOW()
                             WHERE thread_id = %s
-                            RETURNING thread_id, title, status, created_at, updated_at, error_message
+                            RETURNING {_THREAD_COLUMNS}
                             """,
                             (str(next_status), thread_id),
                         )
@@ -210,4 +282,8 @@ class PostgresThreadRepository:
             created_at=row["created_at"],
             updated_at=row.get("updated_at"),
             error_message=row.get("error_message"),
+            last_trace_id=row.get("last_trace_id"),
+            audit_sampled=bool(row.get("audit_sampled", False)),
+            audit_review_valid=row.get("audit_review_valid"),
+            audit_reviewed_at=row.get("audit_reviewed_at"),
         )

@@ -1,10 +1,12 @@
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 import logging
+import random
 import secrets
 import time
 from typing import Any
 
-from langfuse import propagate_attributes
+from langfuse import Langfuse, propagate_attributes
 from langfuse.langchain import CallbackHandler
 from langgraph.types import Command
 
@@ -19,8 +21,8 @@ from src.core.metrics import (
     WORKFLOW_RUNS_TOTAL,
 )
 from src.core.observability import get_request_id
-from src.domain.enums import Decision, WorkflowStatus
-from src.domain.ports import JobQueue
+from src.domain.enums import Decision, OverrideReasonCode, WorkflowStatus
+from src.domain.ports import EvalFeedback, JobQueue
 from src.repositories.decisions import DecisionRepository
 from src.repositories.threads import ThreadRecord, ThreadRepository
 from src.workflow.state import new_invoice_state
@@ -39,18 +41,24 @@ class WorkflowService:
         checkpointer: Any,
         decision_repo: DecisionRepository | None = None,
         job_queue: JobQueue | None = None,
+        eval_feedback: EvalFeedback | None = None,
         thread_id_bytes: int = 16,
         max_invoice_chars: int = 50_000,
         stuck_running_timeout_seconds: int = 360,
+        auto_pay_audit_sample_rate: float = 0.05,
+        rng: Callable[[], float] | None = None,
     ) -> None:
         self._thread_repo = thread_repo
         self._decision_repo = decision_repo
         self._graph_app = graph_app
         self._checkpointer = checkpointer
         self._job_queue = job_queue
+        self._eval_feedback = eval_feedback
         self._thread_id_bytes = thread_id_bytes
         self._max_invoice_chars = max_invoice_chars
         self._stuck_running_timeout_seconds = stuck_running_timeout_seconds
+        self._auto_pay_audit_sample_rate = auto_pay_audit_sample_rate
+        self._rng = rng or random.random
 
     def list_threads(self) -> list[dict]:
         return [
@@ -60,6 +68,8 @@ class WorkflowService:
                 "status": record.status,
                 "created_at": record.created_at.isoformat(),
                 "error": record.error_message,
+                "audit_sampled": record.audit_sampled,
+                "audit_review_valid": record.audit_review_valid,
             }
             for record in self._thread_repo.list_all()
         ]
@@ -170,10 +180,11 @@ class WorkflowService:
         *,
         reviewer: str | None = None,
         comment: str | None = None,
+        override_reason_code: OverrideReasonCode | None = None,
     ) -> dict:
         queue = self._require_job_queue()
 
-        self._thread_repo.lock_for_transition(
+        locked_record = self._thread_repo.lock_for_transition(
             thread_id,
             allowed_statuses=(WorkflowStatus.AWAITING_REVIEW.value,),
             next_status=WorkflowStatus.RUNNING.value,
@@ -207,12 +218,24 @@ class WorkflowService:
                 decision=decision,
                 reviewer=reviewer,
                 comment=comment,
+                override_reason_code=override_reason_code,
+            )
+
+        if self._eval_feedback is not None:
+            self._eval_feedback.record_human_decision(
+                thread_id=thread_id,
+                trace_id=locked_record.last_trace_id,
+                decision=decision,
+                override_reason_code=override_reason_code,
+                reviewer=reviewer,
+                comment=comment,
             )
 
         logger.info(
-            "Enqueued invoice resume job (thread_id=%s, decision=%s, reviewer=%s, job_id=%s)",
+            "Enqueued invoice resume job (thread_id=%s, decision=%s, reason=%s, reviewer=%s, job_id=%s)",
             thread_id,
             decision.value,
+            override_reason_code.value if override_reason_code else None,
             reviewer,
             job_id,
         )
@@ -226,10 +249,51 @@ class WorkflowService:
         snapshot["job_id"] = job_id
         return snapshot
 
+    def record_audit_review(
+        self,
+        thread_id: str,
+        *,
+        valid: bool,
+        reviewer: str | None = None,
+        comment: str | None = None,
+    ) -> dict:
+        """Records a post-payment QA audit verdict for an auto-paid invoice."""
+        record = self._thread_repo.get(thread_id)
+        if record is None:
+            raise ThreadNotFoundError(thread_id)
+        if record.status != WorkflowStatus.PAID.value:
+            raise InvalidTransitionError(
+                f"Audit review is only allowed on PAID threads (current status: '{record.status}')"
+            )
+
+        updated = self._thread_repo.record_audit_review(thread_id, valid=valid)
+        if self._eval_feedback is not None:
+            self._eval_feedback.record_auto_pay_audit(
+                thread_id=thread_id,
+                trace_id=updated.last_trace_id,
+                valid=valid,
+                reviewer=reviewer,
+                comment=comment,
+            )
+
+        logger.info(
+            "Recorded auto-pay audit review (thread_id=%s, valid=%s, reviewer=%s)",
+            thread_id,
+            valid,
+            reviewer,
+        )
+        return self._build_snapshot(
+            thread_id,
+            fallback_status=updated.status,
+            error_message=updated.error_message,
+        )
+
     def execute_run(self, thread_id: str, raw_invoice_text: str) -> dict:
         """Runs the workflow graph synchronously (called by the Arq worker)."""
         started = time.perf_counter()
-        config = self._graph_config(thread_id)
+        trace_id = Langfuse.create_trace_id()
+        self._thread_repo.set_last_trace_id(thread_id, trace_id)
+        config = self._graph_config(thread_id, trace_id=trace_id)
         initial_state = new_invoice_state(
             thread_id=thread_id,
             raw_invoice_text=raw_invoice_text,
@@ -256,6 +320,13 @@ class WorkflowService:
             thread_id, fallback_status=WorkflowStatus.FAILED.value
         )
         self._thread_repo.update_status(thread_id, result["status"], error_message=None)
+        if (
+            result["status"] == WorkflowStatus.PAID.value
+            and self._auto_pay_audit_sample_rate > 0
+            and self._rng() < self._auto_pay_audit_sample_rate
+        ):
+            self._thread_repo.mark_audit_sampled(thread_id)
+            result["audit_sampled"] = True
         WORKFLOW_DURATION_SECONDS.labels(action="run").observe(time.perf_counter() - started)
         WORKFLOW_RUNS_TOTAL.labels(action="run", outcome=result["status"]).inc()
         if result["status"] == WorkflowStatus.AWAITING_REVIEW.value:
@@ -324,10 +395,15 @@ class WorkflowService:
             now = datetime.now(timezone.utc)
         return (now - updated) > timedelta(seconds=self._stuck_running_timeout_seconds)
 
-    def _graph_config(self, thread_id: str) -> dict:
+    def _graph_config(self, thread_id: str, *, trace_id: str | None = None) -> dict:
+        callback = (
+            CallbackHandler(trace_context={"trace_id": trace_id})
+            if trace_id
+            else CallbackHandler()
+        )
         return {
             "configurable": {"thread_id": thread_id},
-            "callbacks": [CallbackHandler()],
+            "callbacks": [callback],
         }
 
     def _list_decisions(self, thread_id: str) -> list[dict]:
@@ -339,6 +415,7 @@ class WorkflowService:
                 "decision": d.decision,
                 "reviewer": d.reviewer,
                 "comment": d.comment,
+                "override_reason_code": d.override_reason_code,
                 "decided_at": d.decided_at.isoformat(),
             }
             for d in self._decision_repo.list_for_thread(thread_id)
@@ -380,6 +457,7 @@ class WorkflowService:
         else:
             status = fallback_status
 
+        record = self._thread_repo.get(thread_id)
         return {
             "thread_id": thread_id,
             "status": status,
@@ -388,5 +466,7 @@ class WorkflowService:
             "state": shaped_state,
             "interrupt": interrupt_data,
             "error": error_message,
+            "audit_sampled": record.audit_sampled if record else False,
+            "audit_review_valid": record.audit_review_valid if record else None,
             "decisions": self._list_decisions(thread_id),
         }

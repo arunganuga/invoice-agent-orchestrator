@@ -2,7 +2,7 @@ from collections.abc import Collection, Sequence
 from datetime import datetime, timezone
 
 from src.core.errors import InvalidTransitionError, ThreadNotFoundError
-from src.domain.enums import Decision, WorkflowStatus
+from src.domain.enums import Decision, OverrideReasonCode, WorkflowStatus
 from src.domain.schemas import AuditResult, ExtractedInvoice, LineItem, PurchaseOrder
 from src.repositories.decisions import DecisionRecord
 from src.repositories.threads import ThreadRecord
@@ -131,6 +131,7 @@ class FakeDecisionRepository:
         decision: Decision,
         reviewer: str | None = None,
         comment: str | None = None,
+        override_reason_code: OverrideReasonCode | None = None,
     ) -> DecisionRecord:
         rec = DecisionRecord(
             id=len(self._records) + 1,
@@ -138,6 +139,7 @@ class FakeDecisionRepository:
             decision=decision.value,
             reviewer=reviewer,
             comment=comment,
+            override_reason_code=override_reason_code.value if override_reason_code else None,
             decided_at=datetime.now(timezone.utc),
         )
         self._records.append(rec)
@@ -145,6 +147,52 @@ class FakeDecisionRepository:
 
     def list_for_thread(self, thread_id: str) -> list[DecisionRecord]:
         return [r for r in reversed(self._records) if r.thread_id == thread_id]
+
+
+class FakeEvalFeedback:
+    def __init__(self) -> None:
+        self.human_decisions: list[dict] = []
+        self.auto_pay_audits: list[dict] = []
+
+    def record_human_decision(
+        self,
+        *,
+        thread_id: str,
+        trace_id: str | None,
+        decision: Decision,
+        override_reason_code: OverrideReasonCode | None = None,
+        reviewer: str | None = None,
+        comment: str | None = None,
+    ) -> None:
+        self.human_decisions.append(
+            {
+                "thread_id": thread_id,
+                "trace_id": trace_id,
+                "decision": decision,
+                "override_reason_code": override_reason_code,
+                "reviewer": reviewer,
+                "comment": comment,
+            }
+        )
+
+    def record_auto_pay_audit(
+        self,
+        *,
+        thread_id: str,
+        trace_id: str | None,
+        valid: bool,
+        reviewer: str | None = None,
+        comment: str | None = None,
+    ) -> None:
+        self.auto_pay_audits.append(
+            {
+                "thread_id": thread_id,
+                "trace_id": trace_id,
+                "valid": valid,
+                "reviewer": reviewer,
+                "comment": comment,
+            }
+        )
 
 
 class FakeThreadRepository:
@@ -191,7 +239,61 @@ class FakeThreadRepository:
             created_at=rec.created_at,
             updated_at=datetime.now(timezone.utc),
             error_message=error_message,
+            last_trace_id=rec.last_trace_id,
+            audit_sampled=rec.audit_sampled,
+            audit_review_valid=rec.audit_review_valid,
+            audit_reviewed_at=rec.audit_reviewed_at,
         )
+
+    def set_last_trace_id(self, thread_id: str, trace_id: str) -> None:
+        rec = self._threads[thread_id]
+        self._threads[thread_id] = ThreadRecord(
+            thread_id=rec.thread_id,
+            title=rec.title,
+            status=rec.status,
+            created_at=rec.created_at,
+            updated_at=datetime.now(timezone.utc),
+            error_message=rec.error_message,
+            last_trace_id=trace_id,
+            audit_sampled=rec.audit_sampled,
+            audit_review_valid=rec.audit_review_valid,
+            audit_reviewed_at=rec.audit_reviewed_at,
+        )
+
+    def mark_audit_sampled(self, thread_id: str) -> None:
+        rec = self._threads[thread_id]
+        self._threads[thread_id] = ThreadRecord(
+            thread_id=rec.thread_id,
+            title=rec.title,
+            status=rec.status,
+            created_at=rec.created_at,
+            updated_at=datetime.now(timezone.utc),
+            error_message=rec.error_message,
+            last_trace_id=rec.last_trace_id,
+            audit_sampled=True,
+            audit_review_valid=rec.audit_review_valid,
+            audit_reviewed_at=rec.audit_reviewed_at,
+        )
+
+    def record_audit_review(self, thread_id: str, *, valid: bool) -> ThreadRecord:
+        rec = self._threads.get(thread_id)
+        if rec is None:
+            raise ThreadNotFoundError(thread_id)
+        now = datetime.now(timezone.utc)
+        updated = ThreadRecord(
+            thread_id=rec.thread_id,
+            title=rec.title,
+            status=rec.status,
+            created_at=rec.created_at,
+            updated_at=now,
+            error_message=rec.error_message,
+            last_trace_id=rec.last_trace_id,
+            audit_sampled=True,
+            audit_review_valid=valid,
+            audit_reviewed_at=now,
+        )
+        self._threads[thread_id] = updated
+        return updated
 
     def delete(self, thread_id: str) -> bool:
         self.events.append(f"repo.delete:{thread_id}")

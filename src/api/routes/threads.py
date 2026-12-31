@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, Query, status
 
 from src.api.deps import get_workflow_service
 from src.api.dto import (
+    AuditReviewReq,
     CreateThreadReq,
     CreateThreadResponse,
     DeleteThreadResponse,
@@ -71,6 +72,24 @@ async def resume_thread(
     return await service.enqueue_resume(
         thread_id,
         req.decision,
+        reviewer=req.reviewer,
+        comment=req.comment,
+        override_reason_code=req.override_reason_code,
+    )
+
+
+@router.post(
+    "/{thread_id}/audit-review",
+    response_model=ThreadResponse,
+)
+def audit_review_thread(
+    thread_id: str,
+    req: AuditReviewReq,
+    service: WorkflowService = Depends(get_workflow_service),
+):
+    return service.record_audit_review(
+        thread_id,
+        valid=req.valid,
         reviewer=req.reviewer,
         comment=req.comment,
     )

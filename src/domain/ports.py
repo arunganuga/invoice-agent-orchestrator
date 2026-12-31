@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Protocol
 
-from src.domain.enums import Decision
+from src.domain.enums import Decision, OverrideReasonCode
 from src.domain.schemas import AuditResult, ExtractedInvoice, PurchaseOrder
 
 if TYPE_CHECKING:
@@ -49,3 +49,26 @@ class JobQueue(Protocol):
         *,
         request_id: str | None = None,
     ) -> str: ...
+
+
+class EvalFeedback(Protocol):
+    def record_human_decision(
+        self,
+        *,
+        thread_id: str,
+        trace_id: str | None,
+        decision: Decision,
+        override_reason_code: OverrideReasonCode | None = None,
+        reviewer: str | None = None,
+        comment: str | None = None,
+    ) -> None: ...
+
+    def record_auto_pay_audit(
+        self,
+        *,
+        thread_id: str,
+        trace_id: str | None,
+        valid: bool,
+        reviewer: str | None = None,
+        comment: str | None = None,
+    ) -> None: ...

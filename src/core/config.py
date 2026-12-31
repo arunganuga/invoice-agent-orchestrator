@@ -37,6 +37,7 @@ class Settings(BaseSettings):
     contract_search_top_k: int = Field(default=2, ge=1)
     max_invoice_chars: int = Field(default=50_000, ge=1)
     thread_id_bytes: int = Field(default=16, ge=4, le=16)
+    auto_pay_audit_sample_rate: float = Field(default=0.05, ge=0.0, le=1.0)
 
     worker_job_timeout_seconds: int = Field(default=300, ge=10)
     worker_max_tries: int = Field(default=2, ge=1)
