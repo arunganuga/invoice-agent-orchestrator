@@ -1,4 +1,4 @@
-from typing import Required, TypedDict
+from typing import Any, Required, TypedDict
 import uuid
 
 from src.domain.enums import WorkflowStatus
@@ -46,6 +46,11 @@ class InvoiceState(TypedDict, total=False):
     escalation_reason: str | None
     validation_errors: list[str]
     retry_count: int
+    handoff_history: list[dict[str, Any]]
+    tool_trace: list[dict[str, Any]]
+    hop_count: int
+    tool_call_count: int
+    budget_exhausted: bool
 
 
 def new_invoice_state(
@@ -66,4 +71,9 @@ def new_invoice_state(
         "escalation_reason": None,
         "validation_errors": [],
         "retry_count": 0,
+        "handoff_history": [],
+        "tool_trace": [],
+        "hop_count": 0,
+        "tool_call_count": 0,
+        "budget_exhausted": False,
     }

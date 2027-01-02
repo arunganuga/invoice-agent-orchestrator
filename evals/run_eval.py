@@ -95,6 +95,7 @@ def build_run_metadata(
     top_k: int,
     trials: int,
     pinecone_mode: str,
+    orchestration_mode: str = "dag",
 ) -> dict[str, Any]:
     return {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -108,6 +109,7 @@ def build_run_metadata(
         "top_k": top_k,
         "trials": trials,
         "pinecone_mode": pinecone_mode,
+        "orchestration_mode": orchestration_mode,
         "splits": list(datasets.keys()),
         "dataset_version": {k: ds.dataset_version for k, ds in datasets.items()},
         "dataset_sha256": {k: ds.content_sha256() for k, ds in datasets.items()},
@@ -144,6 +146,7 @@ def run_evaluation(
     max_extraction_retries: int = 2,
     auto_approve_max_risk_score: int = 20,
     auto_approve_max_total: float = 10000.0,
+    orchestration_mode: str = "dag",
     max_concurrency: int = 4,
     metadata: dict[str, Any] | None = None,
     langfuse_client: Any | None = None,
@@ -171,6 +174,7 @@ def run_evaluation(
             max_extraction_retries=max_extraction_retries,
             auto_approve_max_risk_score=auto_approve_max_risk_score,
             auto_approve_max_total=auto_approve_max_total,
+            orchestration_mode=orchestration_mode,
         )
         scores = evaluate_trial(case, trace)
         if extra_evaluator is not None:
@@ -305,6 +309,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="stub",
         help="Use live Pinecone Local or deterministic clause stub (default: stub).",
     )
+    parser.add_argument(
+        "--orchestration-mode",
+        choices=("dag", "multi_agent"),
+        default="dag",
+        help="Orchestration graph mode to benchmark (default: dag).",
+    )
     parser.add_argument("--max-concurrency", type=int, default=4, help="Parallel worker threads (default: 4).")
     parser.add_argument("--local-only", action="store_true", help="Run locally without uploading to Langfuse Experiments.")
     parser.add_argument("--save-report", type=Path, default=None, help="Path to write full JSON EvalReport.")
@@ -363,6 +373,7 @@ def main(argv: list[str] | None = None) -> int:
         top_k=top_k,
         trials=args.trials,
         pinecone_mode=args.pinecone,
+        orchestration_mode=args.orchestration_mode,
     )
 
     extra_evaluator = None
@@ -393,6 +404,7 @@ def main(argv: list[str] | None = None) -> int:
         max_extraction_retries=settings.max_extraction_retries,
         auto_approve_max_risk_score=settings.auto_approve_max_risk_score,
         auto_approve_max_total=settings.auto_approve_max_total,
+        orchestration_mode=args.orchestration_mode,
         max_concurrency=args.max_concurrency,
         metadata=metadata,
         langfuse_client=langfuse_client,

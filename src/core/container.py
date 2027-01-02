@@ -37,6 +37,7 @@ from src.tools import (
     build_default_tool_registry,
 )
 from src.workflow.graph import GraphDeps, build_graph
+from src.workflow.multi_agent_graph import build_multi_agent_graph
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +103,9 @@ def create_container(
                 max_retries=cfg.llm_max_retries,
             )
 
+            thread_repo = PostgresThreadRepository(db_pool)
+            decision_repo = PostgresDecisionRepository(db_pool)
+
             direct_po_repo = PostgresPurchaseOrderRepository(db_pool)
             direct_contract_search = PineconeContractSearch(pinecone_index, embeddings)
             registry = build_default_tool_registry()
@@ -120,6 +124,12 @@ def create_container(
                         "search_vendor_contracts": lambda vendor_id, query, top_k=2: (
                             direct_contract_search.search(vendor_id, query, top_k)
                         ),
+                        "get_vendor_payment_history": lambda vendor_id, limit=10: [],
+                        "check_duplicate_invoice": lambda vendor_id, total, po_number=None, content_sha256=None: {
+                            "is_duplicate": False,
+                            "matching_thread_ids": [],
+                            "reason": None,
+                        },
                     }
                 )
                 tool_gateway = ToolGateway(registry=registry, transport=in_process_transport)
@@ -137,9 +147,16 @@ def create_container(
                 auto_approve_max_risk_score=cfg.auto_approve_max_risk_score,
                 auto_approve_max_total=cfg.auto_approve_max_total,
             )
-            graph_app = build_graph(deps=graph_deps, checkpointer=checkpointer)
-            thread_repo = PostgresThreadRepository(db_pool)
-            decision_repo = PostgresDecisionRepository(db_pool)
+            if cfg.orchestration_mode == "multi_agent":
+                logger.info("Building Multi-Agent Supervisor + Specialists graph...")
+                graph_app = build_multi_agent_graph(
+                    deps=graph_deps,
+                    tool_gateway=tool_gateway,
+                    checkpointer=checkpointer,
+                )
+            else:
+                logger.info("Building deterministic DAG workflow graph...")
+                graph_app = build_graph(deps=graph_deps, checkpointer=checkpointer)
             workflow_service = WorkflowService(
                 thread_repo=thread_repo,
                 decision_repo=decision_repo,

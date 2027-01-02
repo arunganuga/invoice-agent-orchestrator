@@ -14,7 +14,9 @@ from src.core.errors import ExtractionFailedError, UpstreamUnavailableError
 from src.domain.enums import WorkflowStatus
 from src.domain.ports import ContractAuditor, ContractSearch, InvoiceExtractor
 from src.domain.schemas import PurchaseOrder
+from src.tools import InProcessToolTransport, ToolGateway, build_default_tool_registry
 from src.workflow.graph import GraphDeps, build_graph
+from src.workflow.multi_agent_graph import build_multi_agent_graph
 from src.workflow.state import new_invoice_state
 
 _WORD_RE = re.compile(r"[a-z0-9]+")
@@ -176,6 +178,7 @@ def run_case_with_recording(
     max_extraction_retries: int = 2,
     auto_approve_max_risk_score: int = 20,
     auto_approve_max_total: float = 10000.0,
+    orchestration_mode: str = "dag",
     callbacks: list[Any] | None = None,
 ) -> EvalRunTrace:
     """Executes one isolated trial of the LangGraph workflow and captures full telemetry."""
@@ -194,7 +197,27 @@ def run_case_with_recording(
         auto_approve_max_total=auto_approve_max_total,
     )
     checkpointer = MemorySaver()
-    graph = build_graph(deps, checkpointer=checkpointer)
+    if orchestration_mode == "multi_agent":
+        transport = InProcessToolTransport(
+            {
+                "lookup_purchase_order": lambda po_number: (
+                    po.model_dump() if (po := po_repo.get(po_number)) else None
+                ),
+                "search_vendor_contracts": lambda vendor_id, query, top_k=2: (
+                    recorder.search(vendor_id, query, top_k)
+                ),
+                "get_vendor_payment_history": lambda vendor_id, limit=10: [],
+                "check_duplicate_invoice": lambda vendor_id, total, po_number=None, content_sha256=None: {
+                    "is_duplicate": False,
+                    "matching_thread_ids": [],
+                    "reason": None,
+                },
+            }
+        )
+        gateway = ToolGateway(registry=build_default_tool_registry(), transport=transport)
+        graph = build_multi_agent_graph(deps, tool_gateway=gateway, checkpointer=checkpointer)
+    else:
+        graph = build_graph(deps, checkpointer=checkpointer)
 
     thread_id = f"eval-{case.id}-t{trial_index}-{uuid.uuid4().hex[:8]}"
     token_tracker = TokenUsageCallbackHandler()
