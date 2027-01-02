@@ -1,0 +1,253 @@
+{
+  "dataset_name": "invoice-orchestrator-replay-traces",
+  "dataset_version": "1.0.0",
+  "description": "Recorded multi-agent MCP tool trajectories for deterministic offline replay evaluation across model and prompt upgrades.",
+  "cases": [
+    {
+      "id": "replay-clean-01",
+      "category": "clean_autopay",
+      "description": "Clean PO-9002 invoice with no duplicate or history anomalies.",
+      "raw_invoice_text": "Invoice #INV-9002\nVendor: Acme Corp (Vendor ID: VEND-101)\nPurchase Order: PO-9002\nItems:\n- 10x Cloud Server Racks @ $350.00 each\nPayment Terms: Net-30\nTotal Due: $3,500.00",
+      "recorded_tool_calls": [
+        {
+          "tool_name": "lookup_purchase_order",
+          "arguments": {"po_number": "PO-9002"},
+          "response": {"po_number": "PO-9002", "vendor_id": "VEND-101", "max_amount": 8000.0, "status": "OPEN"}
+        },
+        {
+          "tool_name": "search_vendor_contracts",
+          "arguments": {"vendor_id": "VEND-101", "query": "Cloud Server Racks", "top_k": 2},
+          "response": ["Standard pricing for Cloud Server Racks is $350.00 per unit for orders under 50 units."]
+        },
+        {
+          "tool_name": "search_vendor_contracts",
+          "arguments": {"vendor_id": "VEND-101", "query": "standard payment terms Net-30", "top_k": 2},
+          "response": ["Standard payment terms are Net-30 from the date of invoice receipt."]
+        },
+        {
+          "tool_name": "check_duplicate_invoice",
+          "arguments": {"vendor_id": "VEND-101", "total": 3500.0, "po_number": "PO-9002"},
+          "response": {"is_duplicate": false, "matching_thread_ids": [], "reason": null}
+        },
+        {
+          "tool_name": "get_vendor_payment_history",
+          "arguments": {"vendor_id": "VEND-101", "limit": 10},
+          "response": [{"thread_id": "thread-prev-1", "status": "PAID", "total": 3200.0}]
+        }
+      ],
+      "expected_tool_names": [
+        "lookup_purchase_order",
+        "search_vendor_contracts",
+        "check_duplicate_invoice",
+        "get_vendor_payment_history"
+      ],
+      "expected_handoff_pairs": [
+        ["supervisor", "contract_investigator"],
+        ["contract_investigator", "supervisor"],
+        ["supervisor", "fraud_risk_agent"],
+        ["fraud_risk_agent", "supervisor"],
+        ["supervisor", "validate"]
+      ],
+      "expected_final_status": "PAID",
+      "max_tool_calls_budget": 6
+    },
+    {
+      "id": "replay-surcharge-viol-01",
+      "category": "contract_violation",
+      "description": "PO-8841 with $1,000 rush surcharge (> $500 cap) and PO overrun ($4,500 > $4,000).",
+      "raw_invoice_text": "Hi Finance Team,\nPlease process payment for Acme Corp (Vendor ID: VEND-101) under PO-8841.\nItems delivered:\n- 10x Cloud Server Racks @ $350.00 each\n- 1x Rush Delivery Surcharge @ $1,000.00\nTotal Due: $4,500.00 (Net-30). Thanks!",
+      "recorded_tool_calls": [
+        {
+          "tool_name": "lookup_purchase_order",
+          "arguments": {"po_number": "PO-8841"},
+          "response": {"po_number": "PO-8841", "vendor_id": "VEND-101", "max_amount": 4000.0, "status": "OPEN"}
+        },
+        {
+          "tool_name": "search_vendor_contracts",
+          "arguments": {"vendor_id": "VEND-101", "query": "Cloud Server Racks", "top_k": 2},
+          "response": ["Standard pricing for Cloud Server Racks is $350.00 per unit for orders under 50 units."]
+        },
+        {
+          "tool_name": "search_vendor_contracts",
+          "arguments": {"vendor_id": "VEND-101", "query": "Rush Delivery Surcharge", "top_k": 2},
+          "response": ["Rush delivery surcharges are strictly capped at $500.00 per shipment unless pre-approved in writing."]
+        },
+        {
+          "tool_name": "check_duplicate_invoice",
+          "arguments": {"vendor_id": "VEND-101", "total": 4500.0, "po_number": "PO-8841"},
+          "response": {"is_duplicate": false, "matching_thread_ids": [], "reason": null}
+        },
+        {
+          "tool_name": "get_vendor_payment_history",
+          "arguments": {"vendor_id": "VEND-101", "limit": 10},
+          "response": []
+        }
+      ],
+      "expected_tool_names": [
+        "lookup_purchase_order",
+        "search_vendor_contracts",
+        "check_duplicate_invoice",
+        "get_vendor_payment_history"
+      ],
+      "expected_handoff_pairs": [
+        ["supervisor", "contract_investigator"],
+        ["contract_investigator", "supervisor"],
+        ["supervisor", "fraud_risk_agent"],
+        ["fraud_risk_agent", "supervisor"],
+        ["supervisor", "validate"]
+      ],
+      "expected_final_status": "AWAITING_REVIEW",
+      "max_tool_calls_budget": 7
+    },
+    {
+      "id": "replay-duplicate-fraud-01",
+      "category": "fraud_duplicate",
+      "description": "Clean-looking invoice flagged as duplicate by FraudRiskAgent via check_duplicate_invoice.",
+      "raw_invoice_text": "Invoice #INV-9002-DUP\nVendor: VEND-101\nPO: PO-9002\n- 10x Cloud Server Racks @ $350.00\nTotal Due: $3,500.00 (Net-30)",
+      "recorded_tool_calls": [
+        {
+          "tool_name": "lookup_purchase_order",
+          "arguments": {"po_number": "PO-9002"},
+          "response": {"po_number": "PO-9002", "vendor_id": "VEND-101", "max_amount": 8000.0, "status": "OPEN"}
+        },
+        {
+          "tool_name": "search_vendor_contracts",
+          "arguments": {"vendor_id": "VEND-101", "query": "Cloud Server Racks", "top_k": 2},
+          "response": ["Standard pricing for Cloud Server Racks is $350.00 per unit for orders under 50 units."]
+        },
+        {
+          "tool_name": "check_duplicate_invoice",
+          "arguments": {"vendor_id": "VEND-101", "total": 3500.0, "po_number": "PO-9002"},
+          "response": {
+            "is_duplicate": true,
+            "matching_thread_ids": ["thread-prior-paid-1"],
+            "reason": "same vendor=VEND-101, po=PO-9002, total=$3,500.00 (thread-prior-paid-1)"
+          }
+        },
+        {
+          "tool_name": "get_vendor_payment_history",
+          "arguments": {"vendor_id": "VEND-101", "limit": 10},
+          "response": [{"thread_id": "thread-prior-paid-1", "status": "PAID", "total": 3500.0}]
+        }
+      ],
+      "expected_tool_names": [
+        "lookup_purchase_order",
+        "search_vendor_contracts",
+        "check_duplicate_invoice",
+        "get_vendor_payment_history"
+      ],
+      "expected_handoff_pairs": [
+        ["supervisor", "contract_investigator"],
+        ["contract_investigator", "supervisor"],
+        ["supervisor", "fraud_risk_agent"],
+        ["fraud_risk_agent", "supervisor"],
+        ["supervisor", "validate"]
+      ],
+      "expected_final_status": "AWAITING_REVIEW",
+      "max_tool_calls_budget": 6
+    },
+    {
+      "id": "replay-amount-spike-01",
+      "category": "fraud_anomaly",
+      "description": "Compliant PO-9002 invoice ($7,000) that is >= 3x vendor historical average ($1,500) -> escalated by FraudRiskAgent.",
+      "raw_invoice_text": "Vendor: VEND-101 | PO: PO-9002\n20x Cloud Server Racks @ $350.00 each\nTerms: Net-30\nTotal Due: $7,000.00",
+      "recorded_tool_calls": [
+        {
+          "tool_name": "lookup_purchase_order",
+          "arguments": {"po_number": "PO-9002"},
+          "response": {"po_number": "PO-9002", "vendor_id": "VEND-101", "max_amount": 8000.0, "status": "OPEN"}
+        },
+        {
+          "tool_name": "search_vendor_contracts",
+          "arguments": {"vendor_id": "VEND-101", "query": "Cloud Server Racks", "top_k": 2},
+          "response": ["Standard pricing for Cloud Server Racks is $350.00 per unit for orders under 50 units."]
+        },
+        {
+          "tool_name": "check_duplicate_invoice",
+          "arguments": {"vendor_id": "VEND-101", "total": 7000.0, "po_number": "PO-9002"},
+          "response": {"is_duplicate": false, "matching_thread_ids": [], "reason": null}
+        },
+        {
+          "tool_name": "get_vendor_payment_history",
+          "arguments": {"vendor_id": "VEND-101", "limit": 10},
+          "response": [
+            {"thread_id": "thread-h1", "status": "PAID", "total": 1400.0},
+            {"thread_id": "thread-h2", "status": "PAID", "total": 1600.0}
+          ]
+        }
+      ],
+      "expected_tool_names": [
+        "lookup_purchase_order",
+        "search_vendor_contracts",
+        "check_duplicate_invoice",
+        "get_vendor_payment_history"
+      ],
+      "expected_handoff_pairs": [
+        ["supervisor", "contract_investigator"],
+        ["contract_investigator", "supervisor"],
+        ["supervisor", "fraud_risk_agent"],
+        ["fraud_risk_agent", "supervisor"],
+        ["supervisor", "validate"]
+      ],
+      "expected_final_status": "AWAITING_REVIEW",
+      "max_tool_calls_budget": 6
+    },
+    {
+      "id": "replay-missing-po-01",
+      "category": "missing_po",
+      "description": "Missing PO retries extraction and routes straight to validate without wasting MCP tool calls.",
+      "raw_invoice_text": "Hi AP, Acme Corp (VEND-101) invoice for 5x Cloud Server Racks @ $350.00 = $1,750.00. No PO yet.",
+      "recorded_tool_calls": [],
+      "expected_tool_names": [],
+      "expected_handoff_pairs": [
+        ["supervisor", "extract"],
+        ["supervisor", "validate"]
+      ],
+      "expected_final_status": "AWAITING_REVIEW",
+      "max_tool_calls_budget": 2
+    },
+    {
+      "id": "replay-closed-po-01",
+      "category": "deterministic_rule",
+      "description": "Closed PO returned from MCP lookup_purchase_order triggers deterministic escalation.",
+      "raw_invoice_text": "Vendor ID: VEND-101 | PO: PO-7700\n5x Cloud Server Racks @ $350.00 each\nTotal: $1,750.00 (Net-30)",
+      "recorded_tool_calls": [
+        {
+          "tool_name": "lookup_purchase_order",
+          "arguments": {"po_number": "PO-7700"},
+          "response": {"po_number": "PO-7700", "vendor_id": "VEND-101", "max_amount": 5000.0, "status": "CLOSED"}
+        },
+        {
+          "tool_name": "search_vendor_contracts",
+          "arguments": {"vendor_id": "VEND-101", "query": "Cloud Server Racks", "top_k": 2},
+          "response": ["Standard pricing for Cloud Server Racks is $350.00 per unit for orders under 50 units."]
+        },
+        {
+          "tool_name": "check_duplicate_invoice",
+          "arguments": {"vendor_id": "VEND-101", "total": 1750.0, "po_number": "PO-7700"},
+          "response": {"is_duplicate": false, "matching_thread_ids": [], "reason": null}
+        },
+        {
+          "tool_name": "get_vendor_payment_history",
+          "arguments": {"vendor_id": "VEND-101", "limit": 10},
+          "response": []
+        }
+      ],
+      "expected_tool_names": [
+        "lookup_purchase_order",
+        "search_vendor_contracts",
+        "check_duplicate_invoice",
+        "get_vendor_payment_history"
+      ],
+      "expected_handoff_pairs": [
+        ["supervisor", "contract_investigator"],
+        ["contract_investigator", "supervisor"],
+        ["supervisor", "fraud_risk_agent"],
+        ["fraud_risk_agent", "supervisor"],
+        ["supervisor", "validate"]
+      ],
+      "expected_final_status": "AWAITING_REVIEW",
+      "max_tool_calls_budget": 6
+    }
+  ]
+}
