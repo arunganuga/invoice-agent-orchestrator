@@ -248,20 +248,21 @@ invoice-agent-orchestrator/
 │   └── versions/               # 0001 threads, 0002 decisions, 0003 error_message, 0004 eval_feedback
 ├── docker-compose.yml          # Local Postgres, Redis, and Pinecone Local services
 ├── docs/images/                # Langfuse tracing & evaluation screenshots
-├── evals/                      # 3-layer LLM evaluation harness & online feedback flywheel
-│   ├── datasets/               # clauses.json + versioned dev (36), adversarial (8), held_out (12) splits
+├── evals/                      # 3-layer LLM evaluation harness, replay evals & online feedback flywheel
+│   ├── datasets/               # clauses.json + dev (36), adversarial (8), held_out (12), replay_traces (6)
 │   ├── calibration/            # 30 hand-labeled examples for binary judge calibration
-│   ├── evaluators/             # Layer 1 (component), Layer 2 (outcome/safety), Layer 3 (binary Gemini judge)
+│   ├── evaluators/             # Layer 1 (component), Layer 2 (outcome), Layer 3 (judge), trajectory_replay
 │   ├── recording.py            # RecordingContractSearch, StubContractSearch, token & trajectory capture
 │   ├── reporting.py            # Confusion matrix, 95% Wilson CIs, flip diffing, hard & budget gates
 │   ├── redaction.py            # PII redaction before promoting production traces to datasets
 │   ├── sync_dataset.py         # Idempotent local JSON -> Langfuse Datasets sync CLI
 │   ├── calibrate_judge.py      # Judge calibration CLI (TPR, TNR, Cohen's kappa gate)
-│   ├── run_eval.py             # Multi-trial experiment runner & Langfuse Experiments publisher
+│   ├── run_eval.py             # Multi-trial experiment runner (--orchestration-mode dag|multi_agent)
+│   ├── replay_eval.py          # Deterministic tool-replay eval runner (ReplayToolTransport + Langfuse)
 │   └── export_overrides.py     # Exports redacted production overrides & false auto-pays as eval candidates
 ├── pyproject.toml              # Project dependencies, pytest & coverage config
 ├── uv.lock                     # Reproducible dependency lockfile
-├── invoice-agent-ui/           # React + Vite SPA with live 1s polling, HITL & QA spot-check UI
+├── invoice-agent-ui/           # React + Vite Chat-Agent SPA with handoffs, tool trace, HITL & QA spot-check
 │   ├── .env.example            # VITE_API_URL config
 │   └── src/App.jsx
 ├── scripts/
@@ -272,26 +273,35 @@ invoice-agent-orchestrator/
 ├── tests/
 │   ├── conftest.py             # Shared test env setup (Langfuse off, strict msgpack on)
 │   ├── fakes.py                # Lightweight in-memory fakes & graph factories
-│   ├── unit/                   # 67 offline per-module unit, API & eval tests
+│   ├── unit/                   # 79 offline per-module unit, API, MCP, multi-agent & eval tests
 │   └── integration/            # 6 Docker testcontainers tests (Postgres 16 + Redis 7)
 └── src/
     ├── core/                   # App-wide config, DI container, errors, metrics & request-ID contextvars
-    │   ├── config.py           # pydantic-settings BaseSettings & structured logging setup
-    │   ├── container.py        # Composition root (pooled clients, adapters, checkpointer, services)
-    │   ├── errors.py           # Domain exception hierarchy (AppError -> 404/409/422/502/503)
-    │   ├── metrics.py          # Prometheus counters & histograms
+    │   ├── config.py           # pydantic-settings BaseSettings (ORCHESTRATION_MODE, USE_MCP_TOOLS, etc.)
+    │   ├── container.py        # Composition root (pooled clients, ToolGateway, DAG/multi-agent builder)
+    │   ├── errors.py           # Domain exception hierarchy (AppError -> 403/404/409/422/502/503/504)
+    │   ├── metrics.py          # Prometheus workflow, LLM, upstream & tool-gateway metrics
     │   └── observability.py    # contextvars request_id & RequestIdLogFilter
     ├── domain/                 # Pure domain layer (zero framework/DB imports)
     │   ├── enums.py            # WorkflowStatus, Decision & OverrideReasonCode StrEnums
     │   ├── schemas.py          # Pydantic models (LineItem, ExtractedInvoice, PurchaseOrder, AuditResult)
     │   ├── ports.py            # Narrow Protocol interfaces (+ EvalFeedback)
     │   └── rules.py            # Pluggable deterministic & compliance validation rules engine
-    ├── workflow/               # LangGraph orchestration layer
-    │   ├── state.py            # Typed InvoiceState, sub-dicts & new_invoice_state()
+    ├── tools/                  # Harness tooling layer
+    │   ├── registry.py         # Versioned (name, version) ToolRegistry with default pointer & pinned_versions
+    │   └── gateway.py          # Policy-enforcing ToolGateway (RBAC, approval_token, timeouts, recording)
+    ├── mcp_server/             # Official MCP v2 Streamable HTTP server (FastAPI/Starlette ASGI)
+    │   ├── server.py           # lookup_purchase_order, search_vendor_contracts, payment_history, duplicate check
+    │   └── main.py             # Standalone uvicorn entrypoint on http://127.0.0.1:8001/mcp
+    ├── workflow/               # LangGraph orchestration layer (DAG & Multi-Agent modes)
+    │   ├── state.py            # Typed InvoiceState (+ handoff_history, tool_trace, budgets)
+    │   ├── handoffs.py         # Typed HandoffRecord, ToolTraceEntry & ExecutionBudget
     │   ├── prompts.py          # Versioned system/human prompt templates (v2)
-    │   ├── nodes.py            # Graph nodes receiving narrow protocol/rule dependencies
-    │   └── graph.py            # GraphDeps & StateGraph builder/routers
-    ├── adapters/               # Gemini, Postgres PO, Pinecone, Redis Lock, Arq & LangfuseFeedback adapters
+    │   ├── nodes.py            # Deterministic & extraction nodes shared across modes
+    │   ├── graph.py            # Deterministic DAG StateGraph (ORCHESTRATION_MODE=dag)
+    │   ├── agents/             # Supervisor, ContractInvestigator & FraudRiskAgent (Command handoffs)
+    │   └── multi_agent_graph.py # Multi-Agent Supervisor + Specialists graph (ORCHESTRATION_MODE=multi_agent)
+    ├── adapters/               # Gemini, Postgres PO, Pinecone, Redis Lock, Arq, MCP Client & LangfuseFeedback
     ├── repositories/           # PostgresThreadRepository (FOR UPDATE) & PostgresDecisionRepository
     ├── services/               # WorkflowService (lifecycle, guards, trace binding, QA sampling, feedback)
     ├── api/                    # FastAPI transport layer (app, deps, DTOs, middleware, exception handlers, routes)
@@ -567,8 +577,41 @@ uv run python -m evals.run_eval \
   --model gemini-3.5-flash-lite \
   --judge-model gemini-3.5-flash \
   --pinecone live \
+  --orchestration-mode multi_agent \
   --enforce-hard-gates
 ```
+
+### Deterministic Tool-Replay Evals (`evals/replay_eval.py`)
+
+Replay recorded multi-agent MCP trajectories (`evals/datasets/replay_traces.json`) using `ReplayToolTransport` (no live Postgres, Pinecone, or MCP required) to measure `tool_selection_f1`, `handoff_accuracy`, `step_efficiency`, and `decision_consistency` (`FN_FALSE_AUTOPAY == 0`) across model or prompt upgrades:
+
+```bash
+uv run python -m evals.replay_eval \
+  --name replay-v1-flash-lite \
+  --model gemini-3.5-flash-lite \
+  --enforce-hard-gates
+```
+
+---
+
+## Agent Harness: MCP Server, Tool Registry & Multi-Agent Mode
+
+Run the standalone **MCP v2 Streamable HTTP** server (`invoice-erp-tools`) and route the **Multi-Agent Supervisor + Specialist** graph (`ContractInvestigatorAgent` + `FraudRiskAgent`) through the policy-enforcing `ToolGateway`:
+
+```bash
+# Terminal 1 — Start MCP v2 Streamable HTTP server (http://127.0.0.1:8001/mcp)
+uv run python -m src.mcp_server.main
+
+# Terminal 2 — Start Arq worker in Multi-Agent + MCP mode
+ORCHESTRATION_MODE=multi_agent USE_MCP_TOOLS=true uv run arq src.worker.main.WorkerSettings
+
+# Terminal 3 — Start FastAPI server in Multi-Agent + MCP mode
+ORCHESTRATION_MODE=multi_agent USE_MCP_TOOLS=true uv run uvicorn src.api.app:app --port 8000
+```
+
+- **Declarative Tool Registry (`src/tools/registry.py`):** keyed by `(name, version)` with a default pointer, `deprecated` flag, `risk_tier` (`read_only` vs. `mutating`), and `list_for_agent(role, pinned_versions=...)` so each specialist only sees its authorized tools.
+- **Policy-Enforcing Tool Gateway (`src/tools/gateway.py`):** enforces agent allowlists (`403`), mandatory `approval_token` for mutating tools, per-tool timeouts (`504`), Prometheus metrics (`invoice_tool_calls_total`), Langfuse spans, and `ToolCallRecord` capture.
+- **A/B Mode Flag (`ORCHESTRATION_MODE=dag|multi_agent`):** keeps the original deterministic DAG intact alongside the Supervisor/Specialists graph (`Command(goto=...)` handoffs + `ExecutionBudget` loop breakers) for side-by-side Langfuse benchmarking.
 
 ---
 
@@ -577,12 +620,12 @@ uv run python -m evals.run_eval \
 Tests are organized by type (`tests/unit/` vs. `tests/integration/`) and module, with Langfuse disabled and `LANGGRAPH_STRICT_MSGPACK=true` enabled automatically in `tests/conftest.py`. GitHub Actions (`.github/workflows/ci.yml`) runs offline unit/eval tests and the frontend Vite build on every push/PR with zero API keys required:
 
 ```bash
-# Fast offline unit, API & eval tests (67 tests, no Docker required)
+# Fast offline unit, API, MCP, multi-agent & eval tests (79 tests, no Docker required)
 uv run pytest tests/unit --cov=src
 
 # Real Docker PostgreSQL 16 + Redis 7 integration tests (6 tests, mocked LLM/Pinecone)
 uv run pytest -m integration
 
-# Full suite + coverage report (73 tests)
+# Full suite + coverage report (85 tests)
 uv run pytest --cov=src
 ```
