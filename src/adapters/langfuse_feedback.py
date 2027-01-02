@@ -19,6 +19,13 @@ def _format_comment(reviewer: str | None, comment: str | None) -> str | None:
     return " | ".join(parts) if parts else None
 
 
+def _score_target(thread_id: str, trace_id: str | None) -> dict[str, str]:
+    """Langfuse Cloud requires exactly one of trace_id or session_id per score."""
+    if trace_id:
+        return {"trace_id": trace_id}
+    return {"session_id": thread_id}
+
+
 class LangfuseFeedbackAdapter:
     """Fail-open online eval feedback adapter logging human review & QA audit scores to Langfuse."""
 
@@ -42,11 +49,9 @@ class LangfuseFeedbackAdapter:
             client = self._get_client()
             formatted_comment = _format_comment(reviewer, comment)
             common: dict[str, Any] = {
-                "session_id": thread_id,
+                **_score_target(thread_id, trace_id),
                 "comment": formatted_comment,
             }
-            if trace_id:
-                common["trace_id"] = trace_id
 
             client.create_score(
                 name="human_decision",
@@ -90,11 +95,9 @@ class LangfuseFeedbackAdapter:
             client = self._get_client()
             formatted_comment = _format_comment(reviewer, comment)
             common: dict[str, Any] = {
-                "session_id": thread_id,
+                **_score_target(thread_id, trace_id),
                 "comment": formatted_comment,
             }
-            if trace_id:
-                common["trace_id"] = trace_id
 
             client.create_score(
                 name="auto_pay_audit",

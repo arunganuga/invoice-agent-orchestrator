@@ -712,8 +712,19 @@ def test_langfuse_feedback_adapter_scores_and_fails_open():
     assert by_name["human_override"]["value"] == 1
     assert by_name["override_reason_code"]["value"] == "FALSE_POSITIVE_AUDIT"
     assert by_name["human_override"]["trace_id"] == "a" * 32
-    assert by_name["human_override"]["session_id"] == "thread-1"
+    assert "session_id" not in by_name["human_override"]
     fake_lf.flush.assert_called_once()
+
+    # Fallback to session_id only when trace_id is None
+    fake_lf.reset_mock()
+    adapter.record_human_decision(
+        thread_id="thread-fallback",
+        trace_id=None,
+        decision=Decision.REJECT,
+    )
+    fb_kwargs = fake_lf.create_score.call_args_list[0].kwargs
+    assert fb_kwargs["session_id"] == "thread-fallback"
+    assert "trace_id" not in fb_kwargs
 
     fake_lf.reset_mock()
     adapter.record_auto_pay_audit(
