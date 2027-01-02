@@ -28,3 +28,15 @@ UPSTREAM_ERRORS_TOTAL = Counter(
     "Total upstream infrastructure failures",
     ["service"],
 )
+
+TOOL_CALLS_TOTAL = Counter(
+    "invoice_tool_calls_total",
+    "Total tool invocations routed through ToolGateway",
+    ["tool", "agent", "outcome"],
+)
+
+TOOL_DURATION_SECONDS = Histogram(
+    "invoice_tool_duration_seconds",
+    "Tool invocation latency in seconds",
+    ["tool"],
+)

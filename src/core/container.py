@@ -14,13 +14,16 @@ from src.adapters import (
     GeminiContractAuditor,
     GeminiInvoiceExtractor,
     LangfuseFeedbackAdapter,
+    MCPContractSearch,
+    MCPPurchaseOrderRepository,
+    MCPStreamableHTTPTransport,
     PineconeContractSearch,
     PostgresPurchaseOrderRepository,
     RedisPaymentLock,
     resolve_pinecone_index_host,
 )
 from src.core.config import Settings, load_settings
-from src.domain.ports import JobQueue
+from src.domain.ports import ContractSearch, JobQueue, PurchaseOrderRepository
 from src.repositories import (
     DecisionRepository,
     PostgresDecisionRepository,
@@ -28,6 +31,11 @@ from src.repositories import (
     ThreadRepository,
 )
 from src.services import WorkflowService
+from src.tools import (
+    InProcessToolTransport,
+    ToolGateway,
+    build_default_tool_registry,
+)
 from src.workflow.graph import GraphDeps, build_graph
 
 logger = logging.getLogger(__name__)
@@ -44,6 +52,7 @@ class AppContainer:
     thread_repo: ThreadRepository
     decision_repo: DecisionRepository
     workflow_service: WorkflowService
+    tool_gateway: ToolGateway | None = None
 
 
 @contextmanager
@@ -93,11 +102,35 @@ def create_container(
                 max_retries=cfg.llm_max_retries,
             )
 
+            direct_po_repo = PostgresPurchaseOrderRepository(db_pool)
+            direct_contract_search = PineconeContractSearch(pinecone_index, embeddings)
+            registry = build_default_tool_registry()
+            if cfg.use_mcp_tools:
+                logger.info("Routing agent tools through MCP Streamable HTTP at %s", cfg.mcp_server_url)
+                tool_transport = MCPStreamableHTTPTransport(cfg.mcp_server_url)
+                tool_gateway = ToolGateway(registry=registry, transport=tool_transport)
+                po_repo: PurchaseOrderRepository = MCPPurchaseOrderRepository(tool_gateway)
+                contract_search: ContractSearch = MCPContractSearch(tool_gateway)
+            else:
+                in_process_transport = InProcessToolTransport(
+                    {
+                        "lookup_purchase_order": lambda po_number: (
+                            po.model_dump() if (po := direct_po_repo.get(po_number)) else None
+                        ),
+                        "search_vendor_contracts": lambda vendor_id, query, top_k=2: (
+                            direct_contract_search.search(vendor_id, query, top_k)
+                        ),
+                    }
+                )
+                tool_gateway = ToolGateway(registry=registry, transport=in_process_transport)
+                po_repo = direct_po_repo
+                contract_search = direct_contract_search
+
             graph_deps = GraphDeps(
                 extractor=GeminiInvoiceExtractor(llm),
                 auditor=GeminiContractAuditor(llm),
-                po_repo=PostgresPurchaseOrderRepository(db_pool),
-                contract_search=PineconeContractSearch(pinecone_index, embeddings),
+                po_repo=po_repo,
+                contract_search=contract_search,
                 payment_lock=RedisPaymentLock(redis_client, cfg.payment_lock_ttl_seconds),
                 contract_search_top_k=cfg.contract_search_top_k,
                 max_extraction_retries=cfg.max_extraction_retries,
@@ -129,6 +162,7 @@ def create_container(
                 graph_app=graph_app,
                 thread_repo=thread_repo,
                 decision_repo=decision_repo,
+                tool_gateway=tool_gateway,
                 workflow_service=workflow_service,
             )
         finally:

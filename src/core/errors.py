@@ -34,3 +34,11 @@ class UpstreamUnavailableError(AppError):
 
 class ExtractionFailedError(AppError):
     error_code = "EXTRACTION_FAILED"
+
+
+class ToolAuthorizationError(AppError):
+    error_code = "TOOL_UNAUTHORIZED"
+
+
+class ToolTimeoutError(AppError):
+    error_code = "TOOL_TIMEOUT"

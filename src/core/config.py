@@ -1,6 +1,6 @@
 import json
 import logging
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import Field, ValidationError, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -38,6 +38,12 @@ class Settings(BaseSettings):
     max_invoice_chars: int = Field(default=50_000, ge=1)
     thread_id_bytes: int = Field(default=16, ge=4, le=16)
     auto_pay_audit_sample_rate: float = Field(default=0.05, ge=0.0, le=1.0)
+
+    orchestration_mode: Literal["dag", "multi_agent"] = "dag"
+    use_mcp_tools: bool = False
+    mcp_server_url: str = "http://localhost:8001/mcp"
+    mcp_server_host: str = "127.0.0.1"
+    mcp_server_port: int = Field(default=8001, ge=1, le=65535)
 
     worker_job_timeout_seconds: int = Field(default=300, ge=10)
     worker_max_tries: int = Field(default=2, ge=1)

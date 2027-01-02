@@ -8,6 +8,8 @@ from src.core.errors import (
     ExtractionFailedError,
     InvalidTransitionError,
     ThreadNotFoundError,
+    ToolAuthorizationError,
+    ToolTimeoutError,
     UpstreamUnavailableError,
     ValidationInputError,
 )
@@ -16,11 +18,13 @@ from src.core.observability import get_request_id
 logger = logging.getLogger(__name__)
 
 _ERROR_STATUS_MAP: dict[type[AppError], int] = {
+    ToolAuthorizationError: 403,
     ThreadNotFoundError: 404,
     InvalidTransitionError: 409,
     ValidationInputError: 422,
     ExtractionFailedError: 502,
     UpstreamUnavailableError: 503,
+    ToolTimeoutError: 504,
 }
 
 
